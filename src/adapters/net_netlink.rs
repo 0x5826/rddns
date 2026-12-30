@@ -206,24 +206,24 @@ mod linux_impl {
             }
             let payload = &buf[offset + hdr_len..offset + msg_len];
             match hdr.nlmsg_type {
-                libc::RTM_NEWADDR | libc::RTM_DELADDR => {
-                    if payload.len() >= mem::size_of::<libc::ifaddrmsg>() {
-                        let ifa: libc::ifaddrmsg =
-                            unsafe { ptr::read_unaligned(payload.as_ptr().cast()) };
-                        if let Some(name) = if_indextoname(ifa.ifa_index) {
-                            devices.insert(name);
-                        }
+                libc::RTM_NEWADDR | libc::RTM_DELADDR
+                    if payload.len() >= mem::size_of::<libc::ifaddrmsg>() =>
+                {
+                    let ifa: libc::ifaddrmsg =
+                        unsafe { ptr::read_unaligned(payload.as_ptr().cast()) };
+                    if let Some(name) = if_indextoname(ifa.ifa_index) {
+                        devices.insert(name);
                     }
                 }
-                libc::RTM_NEWLINK | libc::RTM_DELLINK => {
-                    if payload.len() >= mem::size_of::<libc::ifinfomsg>() {
-                        let ifi: libc::ifinfomsg =
-                            unsafe { ptr::read_unaligned(payload.as_ptr().cast()) };
-                        if ifi.ifi_index > 0
-                            && let Some(name) = if_indextoname(ifi.ifi_index as u32)
-                        {
-                            devices.insert(name);
-                        }
+                libc::RTM_NEWLINK | libc::RTM_DELLINK
+                    if payload.len() >= mem::size_of::<libc::ifinfomsg>() =>
+                {
+                    let ifi: libc::ifinfomsg =
+                        unsafe { ptr::read_unaligned(payload.as_ptr().cast()) };
+                    if ifi.ifi_index > 0
+                        && let Some(name) = if_indextoname(ifi.ifi_index as u32)
+                    {
+                        devices.insert(name);
                     }
                 }
                 _ => {}
@@ -351,19 +351,16 @@ mod linux_impl {
                                 libc::IFA_ADDRESS => {
                                     addr_peer = decode_ip(ifa.ifa_family as i32, val);
                                 }
-                                libc::IFA_CACHEINFO => {
-                                    if val.len() >= mem::size_of::<IfaCacheInfo>() {
-                                        let ci: IfaCacheInfo =
-                                            unsafe { ptr::read_unaligned(val.as_ptr().cast()) };
-                                        preferred_lft = ci.ifa_prefered;
-                                        valid_lft = ci.ifa_valid;
-                                    }
+                                libc::IFA_CACHEINFO
+                                    if val.len() >= mem::size_of::<IfaCacheInfo>() =>
+                                {
+                                    let ci: IfaCacheInfo =
+                                        unsafe { ptr::read_unaligned(val.as_ptr().cast()) };
+                                    preferred_lft = ci.ifa_prefered;
+                                    valid_lft = ci.ifa_valid;
                                 }
-                                IFA_FLAGS => {
-                                    if val.len() >= 4 {
-                                        flags =
-                                            u32::from_ne_bytes([val[0], val[1], val[2], val[3]]);
-                                    }
+                                IFA_FLAGS if val.len() >= 4 => {
+                                    flags = u32::from_ne_bytes([val[0], val[1], val[2], val[3]]);
                                 }
                                 _ => {}
                             }
