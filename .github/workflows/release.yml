@@ -1,0 +1,139 @@
+name: Release Static Binaries
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  verify:
+    name: Format, Clippy & Unit Tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Check formatting
+        run: cargo fmt --check
+
+      - name: Run clippy
+        run: cargo clippy --all-targets -- -D warnings
+
+      - name: Run tests
+        run: cargo test --locked
+
+  build:
+    name: Build (${{ matrix.arch_name }})
+    needs: verify
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-musl
+            arch_name: linux-amd64
+            openwrt_arch: x86_64
+          - target: aarch64-unknown-linux-musl
+            arch_name: linux-arm64
+            openwrt_arch: aarch64
+          - target: armv7-unknown-linux-musleabihf
+            arch_name: linux-armv7
+            openwrt_arch: arm
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust target
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Install Zig
+        uses: mlugg/setup-zig@v2
+        with:
+          version: 0.14.0
+
+      - name: Install cargo-zigbuild
+        uses: taiki-e/install-action@cargo-zigbuild
+
+      - name: Build static musl binary
+        env:
+          RUSTFLAGS: "-C target-feature=+crt-static"
+        run: cargo zigbuild --release --locked --target ${{ matrix.target }}
+
+      - name: Verify static linkage and size gate (<= 2.0 MB)
+        run: |
+          BIN="target/${{ matrix.target }}/release/rddnsd"
+          ls -lh "$BIN"
+          file "$BIN"
+          file "$BIN" | grep -qi "statically linked"
+          SIZE=$(stat -c%s "$BIN")
+          echo "Binary size: ${SIZE} bytes"
+          if [ "$SIZE" -gt 2097152 ]; then
+            echo "ERROR: binary size ${SIZE} exceeds 2.0 MB gate (2097152 bytes)"
+            exit 1
+          fi
+
+      - name: Package release archive
+        run: |
+          TAG="${GITHUB_REF_NAME}"
+          ARCHIVE="rddnsd-${TAG}-${{ matrix.arch_name }}.tar.gz"
+          mkdir -p dist stage
+          cp "target/${{ matrix.target }}/release/rddnsd" stage/rddnsd
+          cp LICENSE config.example.json stage/
+          chmod +x stage/rddnsd
+          tar -C stage -czf "dist/${ARCHIVE}" rddnsd LICENSE config.example.json
+          ls -lh "dist/${ARCHIVE}"
+
+      - name: Upload build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: dist-${{ matrix.arch_name }}
+          path: dist/*.tar.gz
+
+  release:
+    name: Publish GitHub Release
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download all artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS
+        run: |
+          cd artifacts
+          sha256sum *.tar.gz > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Create GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAG="${GITHUB_REF_NAME}"
+          cat <<EOF > release_notes.md
+          ## rddns ${TAG}
+
+          Pure static \`musl\` Linux binaries (zero dynamic library dependencies, built-in root CA bundle). Compatible with standard Linux, Docker, NAS, and OpenWrt (23.05 / 24.10 / 25.12+).
+
+          | Archive | Architecture | OpenWrt \`ARCH\` |
+          | :--- | :--- | :--- |
+          | \`rddnsd-${TAG}-linux-amd64.tar.gz\` | x86_64 (\`x86_64-unknown-linux-musl\`) | \`x86_64\` |
+          | \`rddnsd-${TAG}-linux-arm64.tar.gz\` | ARM64 (\`aarch64-unknown-linux-musl\`) | \`aarch64\` |
+          | \`rddnsd-${TAG}-linux-armv7.tar.gz\` | ARMv7 (\`armv7-unknown-linux-musleabihf\`) | \`arm\` |
+
+          Verify checksums with \`sha256sum -c SHA256SUMS.txt\`.
+          EOF
+          gh release create "${TAG}" artifacts/* \
+            --title "rddns ${TAG}" \
+            --notes-file release_notes.md

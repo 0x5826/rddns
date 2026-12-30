@@ -91,7 +91,7 @@ rddnsd ctl test_notify '{"dry_run":false,"event":"ip_updated"}'
 - **响应 `data`**：
   ```json
   {
-    "version": "1.0.0",
+    "version": "2026.12.30",
     "uptime_sec": 86420,
     "record_count": 2,
     "ok_count": 2,
@@ -197,7 +197,7 @@ rddnsd ctl test_notify '{"dry_run":false,"event":"ip_updated"}'
 - **响应 `data`**：
   ```json
   {
-    "version": "1.0.0",
+    "version": "2026.12.30",
     "uptime_sec": 86420,
     "records": {
       "home_v4": {
