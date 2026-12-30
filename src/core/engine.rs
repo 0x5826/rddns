@@ -1,5 +1,5 @@
-use crate::config::{Config, IpSource, RecordConfig};
-use crate::core::ip::detect_record_ip;
+use crate::config::{Config, IpSource, RecordConfig, RecordType};
+use crate::core::ip::detect_record_ip_with_sticky;
 use crate::core::redact::{Logger, Redactor};
 use crate::core::traits::{
     Clock, DnsResolver, HttpClient, NetEvent, NetMonitor, Notifier, NotifyEvent, NotifyEventKind,
@@ -9,6 +9,7 @@ use serde::Serialize;
 use std::collections::BTreeMap;
 use std::net::IpAddr;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -144,6 +145,8 @@ pub struct Engine {
     notifier: Arc<dyn Notifier>,
     redactor: Arc<Redactor>,
     logger: Arc<Logger>,
+    last_good_ip4_url: AtomicUsize,
+    last_good_ip6_url: AtomicUsize,
 }
 
 impl Engine {
@@ -175,6 +178,8 @@ impl Engine {
             notifier,
             redactor,
             logger,
+            last_good_ip4_url: AtomicUsize::new(0),
+            last_good_ip6_url: AtomicUsize::new(0),
         }
     }
 
@@ -239,6 +244,8 @@ impl Engine {
 
         self.config = new_config;
         self.records = next_records;
+        self.last_good_ip4_url.store(0, Ordering::Relaxed);
+        self.last_good_ip6_url.store(0, Ordering::Relaxed);
         self.logger.info("configuration reloaded");
         queued
     }
@@ -423,13 +430,18 @@ impl Engine {
             return;
         }
 
-        let (detected_ip, _source) = match detect_record_ip(
+        let sticky = match cfg.record_type {
+            RecordType::A => &self.last_good_ip4_url,
+            RecordType::AAAA => &self.last_good_ip6_url,
+        };
+        let (detected_ip, _source) = match detect_record_ip_with_sticky(
             &cfg,
             &self.config.global.ip4_urls,
             &self.config.global.ip6_urls,
             self.config.global.http_timeout,
             self.net.as_ref(),
             self.http.as_ref(),
+            Some(sticky),
         ) {
             Ok(res) => res,
             Err(err) => {
@@ -703,13 +715,18 @@ impl Engine {
 
         // Step 1: detect_ip
         let t0 = self.clock.now_mono_ms();
-        let detected = detect_record_ip(
+        let sticky = match cfg.record_type {
+            RecordType::A => &self.last_good_ip4_url,
+            RecordType::AAAA => &self.last_good_ip6_url,
+        };
+        let detected = detect_record_ip_with_sticky(
             cfg,
             &self.config.global.ip4_urls,
             &self.config.global.ip6_urls,
             self.config.global.http_timeout,
             self.net.as_ref(),
             self.http.as_ref(),
+            Some(sticky),
         );
         let ms0 = self.clock.now_mono_ms().saturating_sub(t0);
         let target_ip = match detected {

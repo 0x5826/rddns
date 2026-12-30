@@ -55,6 +55,14 @@ impl Default for GlobalConfig {
     }
 }
 
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+pub struct EventTemplate {
+    #[serde(default)]
+    pub title: String,
+    #[serde(default)]
+    pub body: String,
+}
+
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct WebhookConfig {
     #[serde(default)]
@@ -78,7 +86,11 @@ pub struct WebhookConfig {
     #[serde(default)]
     pub chat_id: String,
     #[serde(default)]
+    pub title_template: String,
+    #[serde(default)]
     pub body_template: String,
+    #[serde(default)]
+    pub event_templates: BTreeMap<String, EventTemplate>,
 }
 
 impl Default for WebhookConfig {
@@ -94,7 +106,9 @@ impl Default for WebhookConfig {
             headers: BTreeMap::new(),
             bot_token: String::new(),
             chat_id: String::new(),
+            title_template: String::new(),
             body_template: String::new(),
+            event_templates: BTreeMap::new(),
         }
     }
 }

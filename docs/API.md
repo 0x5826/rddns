@@ -37,8 +37,11 @@ rddnsd ctl [--socket /var/run/rddns/control.sock] <method> [<params_json>]
 # 健康检查
 rddnsd ctl health
 
-# 查询服务商与 Webhook 元数据（用于动态表单渲染）
+# 查询内置 DNS 服务商元数据（用于动态表单渲染）
 rddnsd ctl list_providers
+
+# 查询通知渠道、事件与模板变量元数据
+rddnsd ctl list_webhooks
 
 # 查询单条记录状态
 rddnsd ctl get_record '{"record":"home_v4"}'
@@ -102,9 +105,9 @@ rddnsd ctl test '{"record":"home_v4"}'
 
 ---
 
-### 3.2 `list_providers` — 查询内置服务商与 Webhook 元数据
+### 3.2 `list_providers` — 查询内置 DNS 服务商元数据
 
-供前端动态生成配置表单与凭据校验规则，避免在前端硬编码字段列表。
+特指 DNS 服务商列表，供外部前端动态生成 DNS 记录与凭据表单，避免硬编码。
 
 - **请求**：`{"method": "list_providers", "params": {}}`
 - **响应 `data`**：
@@ -129,14 +132,58 @@ rddnsd ctl test '{"record":"home_v4"}'
         "optional_credentials": [],
         "supports_proxied": false
       }
-    ],
-    "webhook_types": ["custom", "bark", "telegram"]
+    ]
   }
   ```
 
 ---
 
-### 3.3 `status` — 全量运行状态快照
+### 3.3 `list_webhooks` — 查询通知渠道与模板变量元数据
+
+与 `list_providers` 并列，专门返回通知渠道（`types`）、触发事件（`events`）与可用模板占位符（`variables`），供外部控制台渲染通知配置与模板编辑器。
+
+- **请求**：`{"method": "list_webhooks", "params": {}}`
+- **响应 `data`**：
+  ```json
+  {
+    "types": [
+      {
+        "id": "custom",
+        "required_fields": ["url"],
+        "optional_fields": ["method", "headers", "body_template", "event_templates", "ca_file", "insecure_skip_verify"]
+      },
+      {
+        "id": "bark",
+        "required_fields": ["url"],
+        "optional_fields": ["title_template", "body_template", "event_templates", "headers", "ca_file", "insecure_skip_verify"]
+      },
+      {
+        "id": "telegram",
+        "required_fields": ["chat_id"],
+        "optional_fields": ["bot_token", "url", "title_template", "body_template", "event_templates", "headers", "ca_file", "insecure_skip_verify"]
+      }
+    ],
+    "events": ["ip_updated", "backoff_reached", "halted", "recovered"],
+    "variables": [
+      "event",
+      "domain",
+      "record_id",
+      "provider",
+      "record_type",
+      "state",
+      "old_ip",
+      "new_ip",
+      "consecutive_failures",
+      "error",
+      "timestamp",
+      "time_utc"
+    ]
+  }
+  ```
+
+---
+
+### 3.4 `status` — 全量运行状态快照
 
 返回进程概览与所有记录的当前状态、检测到的 IP、DNS 解析 IP、退避时间及最近错误。
 
@@ -179,7 +226,7 @@ rddnsd ctl test '{"record":"home_v4"}'
 
 ---
 
-### 3.4 `get_record` — 查询单条记录状态
+### 3.5 `get_record` — 查询单条记录状态
 
 - **请求**：`{"method": "get_record", "params": {"record": "home_v4"}}`
 - **响应 `data`**：单条 `RecordStatusSnapshot` 对象（字段同 `status.records.<id>`）。
@@ -187,7 +234,7 @@ rddnsd ctl test '{"record":"home_v4"}'
 
 ---
 
-### 3.5 `test` — 分步 Dry-Run 诊断（只查不写）
+### 3.6 `test` — 分步 Dry-Run 诊断（只查不写）
 
 依次执行本机 IP 探测、UDP DNS 解析、服务商鉴权与记录查询（**不执行任何写操作**），返回每步结果与毫秒耗时。
 
@@ -222,7 +269,7 @@ rddnsd ctl test '{"record":"home_v4"}'
 
 ---
 
-### 3.6 `force_update` — 立即触发同步
+### 3.7 `force_update` — 立即触发同步
 
 跳过防抖与退避等待，立即将目标记录加入下一次调度周期（若原处于 `halted` 会同时解除熔断）。
 
@@ -237,7 +284,7 @@ rddnsd ctl test '{"record":"home_v4"}'
 
 ---
 
-### 3.7 `clear_error` — 清除错误与熔断状态
+### 3.8 `clear_error` — 清除错误与熔断状态
 
 将目标记录的 `state` 重置为 `idle`，清零 `consecutive_failures`、`next_retry_ts`、`last_error`，并立即安排重新检查。
 
@@ -252,7 +299,7 @@ rddnsd ctl test '{"record":"home_v4"}'
 
 ---
 
-### 3.8 `reload` — 原子热重载配置
+### 3.9 `reload` — 原子热重载配置
 
 重新读取 `--config` 指定的 JSON 文件。整个流程严格原子化：先完成配置校验、主链路严格 TLS 客户端、UDP DNS 解析器与 Webhook 客户端的完整构建，**全部成功后一次性提交切换**；任意步骤失败均返回 `ok: false` 并完整保留旧配置与旧运行态。
 
@@ -309,7 +356,9 @@ rddnsd ctl test '{"record":"home_v4"}'
       "headers": {},
       "bot_token": "",
       "chat_id": "",
-      "body_template": ""
+      "title_template": "",
+      "body_template": "",
+      "event_templates": {}
     }
   },
   "records": [
@@ -354,7 +403,21 @@ rddnsd ctl test '{"record":"home_v4"}'
 - `halted`：触发致命错误进入熔断
 - `recovered`：从 `backoff` 或 `halted` 恢复至 `ok`
 
-### 6.1 `type = "bark"`
+### 6.1 模板自定义与三级兜底
+
+所有渠道（`bark` / `telegram` / `custom`）均支持零依赖双层占位符模板，优先级按以下顺序三级回退：
+
+1. `webhook.event_templates.<event>.title` / `.body`（按事件定制）
+2. `webhook.title_template` / `webhook.body_template`（全局通用模板）
+3. 内置默认摘要文案
+
+支持的占位符变量（也可通过 `list_webhooks` 动态获取）：
+`{{event}}`、`{{domain}}`、`{{record_id}}`、`{{provider}}`、`{{record_type}}`、`{{state}}`、`{{old_ip}}`、`{{new_ip}}`、`{{consecutive_failures}}`、`{{error}}`、`{{timestamp}}`、`{{time_utc}}`。
+
+- `bark` 与 `telegram` 渲染纯文本后由 `serde_json` 统一序列化，天然免疫引号/换行转义问题；
+- `custom` 在 `Content-Type` 为 `application/json` 时，自动对占位符值执行 JSON 字符串内容转义。
+
+### 6.2 `type = "bark"`
 
 向 `webhook.url`（例如 `https://api.day.app/<key>` 或自建 Bark 地址）发送 `POST application/json`：
 ```json
@@ -365,7 +428,7 @@ rddnsd ctl test '{"record":"home_v4"}'
 }
 ```
 
-### 6.2 `type = "telegram"`
+### 6.3 `type = "telegram"`
 
 向 `webhook.url`（为空时自动拼接 `https://api.telegram.org/bot<bot_token>/sendMessage`）发送 `POST application/json`：
 ```json
@@ -375,9 +438,9 @@ rddnsd ctl test '{"record":"home_v4"}'
 }
 ```
 
-### 6.3 `type = "custom"`（默认）
+### 6.4 `type = "custom"`（默认）
 
-- 若 `body_template` 为空，发送标准结构化 JSON：
+- 若 `body_template` 与 `event_templates.<event>.body` 均为空，发送标准结构化 JSON：
   ```json
   {
     "event": "ip_updated",
@@ -393,7 +456,7 @@ rddnsd ctl test '{"record":"home_v4"}'
     "error": ""
   }
   ```
-- 若 `body_template` 非空，支持以下占位符替换：`{{event}}`、`{{timestamp}}`、`{{record_id}}`、`{{provider}}`、`{{domain}}`、`{{record_type}}`、`{{state}}`、`{{old_ip}}`、`{{new_ip}}`、`{{consecutive_failures}}`、`{{error}}`。
+- 若配置了模板，按 6.1 占位符规则渲染并发送。
 
 ---
 

@@ -4,7 +4,7 @@ use rddns::adapters::net_netlink::NetlinkMonitor;
 use rddns::config::Config;
 use rddns::control::{ControlEnvelope, ControlServer, error_json, ok_json};
 use rddns::core::engine::Engine;
-use rddns::core::notify::WebhookNotifier;
+use rddns::core::notify::{WEBHOOK_VARIABLES, WebhookNotifier};
 use rddns::core::redact::{LogLevel, Logger, Redactor};
 use rddns::core::traits::{NetMonitor, NoopNotifier, Notifier, SystemClock};
 use serde_json::json;
@@ -97,7 +97,7 @@ fn parse_args() -> Result<CliCommand, String> {
                 "--help" | "-h" => {
                     println!(
                         "Usage: rddnsd ctl [--socket <path>] <method> [<params_json>]\n\
-                         Methods: health, list_providers, status, get_record, force_update, test, reload, clear_error"
+                         Methods: health, list_providers, list_webhooks, status, get_record, force_update, test, reload, clear_error"
                     );
                     process::exit(0);
                 }
@@ -466,8 +466,28 @@ fn handle_control(
                     "optional_credentials": [],
                     "supports_proxied": false
                 }
+            ]
+        })),
+        "list_webhooks" => ok_json(json!({
+            "types": [
+                {
+                    "id": "custom",
+                    "required_fields": ["url"],
+                    "optional_fields": ["method", "headers", "body_template", "event_templates", "ca_file", "insecure_skip_verify"]
+                },
+                {
+                    "id": "bark",
+                    "required_fields": ["url"],
+                    "optional_fields": ["title_template", "body_template", "event_templates", "headers", "ca_file", "insecure_skip_verify"]
+                },
+                {
+                    "id": "telegram",
+                    "required_fields": ["chat_id"],
+                    "optional_fields": ["bot_token", "url", "title_template", "body_template", "event_templates", "headers", "ca_file", "insecure_skip_verify"]
+                }
             ],
-            "webhook_types": ["custom", "bark", "telegram"]
+            "events": ["ip_updated", "backoff_reached", "halted", "recovered"],
+            "variables": WEBHOOK_VARIABLES
         })),
         "status" => match serde_json::to_value(engine.status()) {
             Ok(v) => ok_json(v),

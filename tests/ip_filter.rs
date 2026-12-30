@@ -230,3 +230,59 @@ fn interface_private_ip_falls_back_to_url_when_enabled() {
     assert_eq!(ip, "203.0.113.88".parse::<IpAddr>().unwrap());
     assert!(src.starts_with("fallback via https://api4.ipify.org"));
 }
+
+#[test]
+fn url_probe_sticky_prefers_last_good_source() {
+    use rddns::core::ip::detect_ip_via_urls_sticky;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let urls = vec![
+        "https://a.example".to_string(),
+        "https://b.example".to_string(),
+        "https://c.example".to_string(),
+    ];
+    let sticky = AtomicUsize::new(0);
+
+    // Round 1: A times out -> B succeeds -> sticky updates to 1
+    let http1 = MockUrlHttp::new(vec![
+        Err(HttpError::Timeout("a timed out".to_string())),
+        Ok(HttpResponse {
+            status: 200,
+            headers: vec![],
+            body: b"203.0.113.11\n".to_vec(),
+        }),
+    ]);
+    let (ip1, src1) =
+        detect_ip_via_urls_sticky(&http1, &urls, RecordType::A, 5, Some(&sticky)).unwrap();
+    assert_eq!(ip1, "203.0.113.11".parse::<IpAddr>().unwrap());
+    assert_eq!(src1, "https://b.example");
+    assert_eq!(sticky.load(Ordering::Relaxed), 1);
+    assert_eq!(http1.seen_urls.lock().unwrap().len(), 2);
+
+    // Round 2: starts directly at B (index 1) -> 1 single request, skips dead A
+    let http2 = MockUrlHttp::new(vec![Ok(HttpResponse {
+        status: 200,
+        headers: vec![],
+        body: b"203.0.113.12\n".to_vec(),
+    })]);
+    let (ip2, src2) =
+        detect_ip_via_urls_sticky(&http2, &urls, RecordType::A, 5, Some(&sticky)).unwrap();
+    assert_eq!(ip2, "203.0.113.12".parse::<IpAddr>().unwrap());
+    assert_eq!(src2, "https://b.example");
+    assert_eq!(*http2.seen_urls.lock().unwrap(), vec!["https://b.example"]);
+
+    // Round 3: B fails -> rotates to C (index 2) -> sticky updates to 2
+    let http3 = MockUrlHttp::new(vec![
+        Err(HttpError::Connection("b down".to_string())),
+        Ok(HttpResponse {
+            status: 200,
+            headers: vec![],
+            body: b"203.0.113.13\n".to_vec(),
+        }),
+    ]);
+    let (ip3, src3) =
+        detect_ip_via_urls_sticky(&http3, &urls, RecordType::A, 5, Some(&sticky)).unwrap();
+    assert_eq!(ip3, "203.0.113.13".parse::<IpAddr>().unwrap());
+    assert_eq!(src3, "https://c.example");
+    assert_eq!(sticky.load(Ordering::Relaxed), 2);
+}

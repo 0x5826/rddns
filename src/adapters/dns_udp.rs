@@ -2,7 +2,7 @@ use crate::config::RecordType;
 use crate::core::traits::DnsResolver;
 use std::fs;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket};
-use std::sync::atomic::{AtomicU16, Ordering};
+use std::sync::atomic::{AtomicU16, AtomicUsize, Ordering};
 use std::time::Duration;
 
 const FALLBACK_SERVERS: &[&str] = &["223.5.5.5:53", "119.29.29.29:53", "1.1.1.1:53"];
@@ -11,6 +11,7 @@ static TX_ID: AtomicU16 = AtomicU16::new(0x1234);
 pub struct UdpDnsResolver {
     servers: Vec<SocketAddr>,
     timeout: Duration,
+    last_good_idx: AtomicUsize,
 }
 
 impl UdpDnsResolver {
@@ -47,6 +48,7 @@ impl UdpDnsResolver {
         Self {
             servers,
             timeout: Duration::from_secs(timeout_sec.max(1)),
+            last_good_idx: AtomicUsize::new(0),
         }
     }
 
@@ -104,8 +106,15 @@ impl DnsResolver for UdpDnsResolver {
         };
         let query = build_dns_query(tx_id, domain, qtype)?;
         let mut last_err = String::from("no dns servers available");
+        let len = self.servers.len();
+        if len == 0 {
+            return Err(last_err);
+        }
+        let start = self.last_good_idx.load(Ordering::Relaxed) % len;
 
-        for &server in &self.servers {
+        for offset in 0..len {
+            let idx = (start + offset) % len;
+            let server = self.servers[idx];
             let bind_addr = match server {
                 SocketAddr::V4(_) => "0.0.0.0:0",
                 SocketAddr::V6(_) => "[::]:0",
@@ -135,7 +144,10 @@ impl DnsResolver for UdpDnsResolver {
             };
 
             match parse_dns_response(&buf[..n], tx_id, qtype) {
-                Ok(ips) => return Ok(ips),
+                Ok(ips) => {
+                    self.last_good_idx.store(idx, Ordering::Relaxed);
+                    return Ok(ips);
+                }
                 Err(e) => {
                     last_err = format!("dns parse from {} failed: {}", server, e);
                 }

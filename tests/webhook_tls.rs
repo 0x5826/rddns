@@ -68,20 +68,66 @@ fn webhook_payload_builders_for_bark_telegram_and_custom() {
     assert_eq!(tg_json["chat_id"], "987654321");
     assert!(tg_json["text"].as_str().unwrap().contains("203.0.113.10"));
 
-    // Custom with body_template
+    // Custom with body_template (including JSON escaping for quotes & newlines in error)
+    let mut err_ev = ev.clone();
+    err_ev.event = NotifyEventKind::Halted;
+    err_ev.error = "bad \"token\"\nline2".to_string();
     let custom_cfg = WebhookConfig {
         enabled: true,
         kind: "custom".to_string(),
         url: "https://hook.local/notify".to_string(),
-        body_template: r#"{"msg":"{{domain}} -> {{new_ip}} ({{event}})"}"#.to_string(),
+        body_template:
+            r#"{"msg":"{{domain}} -> {{new_ip}} ({{event}} @ {{time_utc}})","err":"{{error}}"}"#
+                .to_string(),
         ..WebhookConfig::default()
     };
-    let custom_req = build_webhook_request(&custom_cfg, &ev).unwrap();
+    let custom_req = build_webhook_request(&custom_cfg, &err_ev).unwrap();
     let custom_json: serde_json::Value =
         serde_json::from_slice(custom_req.body.as_deref().unwrap()).unwrap();
     assert_eq!(
         custom_json["msg"],
-        "home.example.com -> 203.0.113.10 (ip_updated)"
+        "home.example.com -> 203.0.113.10 (halted @ 2024-12-29T22:40:00Z)"
+    );
+    assert_eq!(custom_json["err"], "bad \"token\"\nline2");
+
+    // Bark with per-event template override
+    let mut event_templates = std::collections::BTreeMap::new();
+    event_templates.insert(
+        "ip_updated".to_string(),
+        rddns::config::EventTemplate {
+            title: "DDNS {{domain}}".to_string(),
+            body: "{{old_ip}} => {{new_ip}}".to_string(),
+        },
+    );
+    let bark_tpl_cfg = WebhookConfig {
+        enabled: true,
+        kind: "bark".to_string(),
+        url: "https://bark.local/mykey".to_string(),
+        title_template: "fallback {{event}}".to_string(),
+        event_templates,
+        ..WebhookConfig::default()
+    };
+    let bark_tpl_req = build_webhook_request(&bark_tpl_cfg, &ev).unwrap();
+    let bark_tpl_json: serde_json::Value =
+        serde_json::from_slice(bark_tpl_req.body.as_deref().unwrap()).unwrap();
+    assert_eq!(bark_tpl_json["title"], "DDNS home.example.com");
+    assert_eq!(bark_tpl_json["body"], "203.0.113.9 => 203.0.113.10");
+
+    // Telegram with body_template only (no extra default title prefix)
+    let tg_tpl_cfg = WebhookConfig {
+        enabled: true,
+        kind: "telegram".to_string(),
+        bot_token: "123456:ABCDEF_token".to_string(),
+        chat_id: "987654321".to_string(),
+        body_template: "[{{provider}}] {{domain}} -> {{new_ip}}".to_string(),
+        ..WebhookConfig::default()
+    };
+    let tg_tpl_req = build_webhook_request(&tg_tpl_cfg, &ev).unwrap();
+    let tg_tpl_json: serde_json::Value =
+        serde_json::from_slice(tg_tpl_req.body.as_deref().unwrap()).unwrap();
+    assert_eq!(
+        tg_tpl_json["text"],
+        "[cloudflare] home.example.com -> 203.0.113.10"
     );
 }
 
