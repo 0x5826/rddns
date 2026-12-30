@@ -6,3 +6,4 @@
 .env.*
 dev-test/
 .DS_Store
+rddns_design.md

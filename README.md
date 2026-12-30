@@ -7,7 +7,6 @@
 - **配置文件完整说明**：[`docs/CONFIG.md`](./docs/CONFIG.md)
 - **控制面与集成 API 文档**：[`docs/API.md`](./docs/API.md)
 - **完整配置模板**：[`config.example.json`](./config.example.json)
-- **架构设计蓝图**：[`rddns_design.md`](./rddns_design.md)
 - **许可证原文**：[`LICENSE`](./LICENSE)
 
 ## 核心特性
