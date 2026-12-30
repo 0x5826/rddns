@@ -1,70 +1,56 @@
-# rddns — 独立静态 Rust DDNS 守护进程
+# rddns — 轻量级动态域名更新守护进程
 
 [![License: MITNC-1.1](https://img.shields.io/badge/License-MITNC--1.1-red.svg)](https://github.com/the-shop/mitnc/blob/main/LICENSE)
 
-轻量、零外部动态库依赖的纯静态 Rust DDNS 守护进程（`rddnsd`），面向 OpenWrt、标准 Linux、Docker 及 NAS 环境，支持实时网卡变更感知、多级故障兜底与外部控制台 API 集成。
+独立、单二进制的动态域名更新（DDNS）守护进程，面向 OpenWrt、Linux、Docker 及 NAS 环境，支持实时网卡地址监测、多云 DNS 自动同步、状态变更通知与外部控制台集成。
 
-- **配置文件完整说明**：[`docs/CONFIG.md`](./docs/CONFIG.md)
-- **控制面与集成 API 文档**：[`docs/API.md`](./docs/API.md)
+- **配置文件说明**：[`docs/CONFIG.md`](./docs/CONFIG.md)
+- **控制面与集成 API**：[`docs/API.md`](./docs/API.md)
 - **完整配置模板**：[`config.example.json`](./config.example.json)
 - **许可证原文**：[`LICENSE`](./LICENSE)
 
-## 核心特性
+## 核心功能
 
-1. **纯静态单二进制与极低资源占用**：不依赖 `libubus`、`libuci`、系统 OpenSSL 或 `ca-bundle`，内置 `webpki-roots` 根证书表；ARM64 静态产物约 1.65 MB（未加 UPX），空闲常驻内存约 1.35 MB。
-2. **原生 RTNETLINK 事件驱动**：直接订阅 Linux 内核地址与链路变更事件（`RTMGRP_IPV4_IFADDR` / `RTMGRP_IPV6_IFADDR` / `RTMGRP_LINK`），空闲态阻塞于内核多路复用；内置防抖、0 HTTP 短路、±10% 抖动指数退避与致命错误 `halted` 熔断。
-3. **纯同步原子化与多级 A/B 兜底**：不引入重型异步运行时，所有状态变更与配置热重载（`reload` / `SIGHUP`）均按原子化事务提交（失败完整保留旧状态）；支持网卡私网/异常自动回退多路 URL 探测（`fallback_to_url`）以及系统 `/etc/resolv.conf` 到多路公共 UDP DNS 的级联兜底。
-4. **主流云服务商与自动域名拆分**：内置 Cloudflare（API v4，支持 `proxied` 短路）、阿里云 DNS（纯 Rust `ACS3-HMAC-SHA256`）、腾讯云 DNSPod（纯 Rust `TC3-HMAC-SHA256`），均支持 `.com.cn` / `.co.uk` 等双后缀最长匹配自动拆分与只读 Dry-Run 诊断。
-5. **TLS 严格隔离与全链路脱敏**：主链路 DNS API 与公网 IP 探测强制校验证书，绝不跳过校验；Webhook 通知使用独立 TLS 上下文（按需支持自签 CA 或跳过校验），内置 `bark`、`telegram` 与 `custom` 模板；所有日志、错误响应与控制面输出均经过统一凭据脱敏管道。
-6. **双入口控制 API**：暴露 `0600` 权限 Unix Domain Socket（NDJSON，`api_version = 1`）与零依赖 CLI 子命令（`rddnsd ctl`），便于 LuCI、自研 Web 控制台及运维脚本直接集成。
+1. **单文件轻量运行**：无外部动态库与系统证书包依赖，开箱即用，常驻内存约 1.5 ~ 3 MB，适合路由器与精简容器长期运行。
+2. **IPv4 与 IPv6 独立管理**：支持按记录分别配置 `A` 与 `AAAA`，互不干扰；支持直读指定网卡、多路公网地址探测、外部命令获取，以及网卡异常或内网地址时自动回退公网探测；IPv6 支持按序号、前缀、后缀或通配规则筛选目标地址。
+3. **内置主流 DNS 服务商**：支持 Cloudflare（含代理模式兼容）、阿里云 DNS 与腾讯云 DNSPod，自动识别主域名与双后缀，记录不存在时自动创建，支持只读诊断测试（不执行写入）。
+4. **稳定更新与故障保护**：实时监听网卡地址变动并自动防抖，地址未变化时跳过远端请求；临时网络故障自动退避重试，鉴权失败或配置错误自动暂停重试防止触发风控；支持配置文件热重载，配置有误时保留原有运行状态。
+5. **状态变更通知与自定义模板**：内置 Bark、Telegram 与自定义 Webhook 通知，仅在地址更新、连续失败、熔断或恢复时触发；支持全局与按事件自定义模板、自定义时区显示及只读预览测试；通知通道支持独立的自签证书配置。
+6. **外部控制台集成**：提供本地控制接口与内置 `rddnsd ctl` 管理命令，可查询健康状态、记录详情、服务商与通知能力清单，便于 LuCI、自研 Web 控制台或运维脚本直接对接。
 
-## 架构流程
+## 工作流程
 
 ```mermaid
 flowchart LR
-    subgraph External["外部控制台与脚本 (LuCI / Web UI / CLI)"]
-        UI["Web 控制台 / LuCI rpcd"]
-        CLI["rddnsd ctl 零依赖客户端"]
-    end
-
-    subgraph Core["rddnsd 纯静态守护进程 (同步 + 内核 poll)"]
-        SOCK["控制面 Unix Socket (0600)<br/>get_health / get_status / diagnose_record / reload_config"]
-        NL["RTNETLINK 监听器<br/>网卡地址变更 + wake pipe"]
-        ENG["单记录独立状态机<br/>防抖 / 短路 / 指数退避 / 熔断"]
-        IP["IP 探测引擎<br/>网卡直读 -> A/B/C URL 兜底"]
-        DNS["轻量 UDP DNS 解析器<br/>resolv.conf -> 公共 DNS 兜底"]
-        PROV["服务商插件 (严格 TLS)<br/>Cloudflare / 阿里云 / 腾讯云"]
-        WH["Webhook 线程 (独立 TLS)<br/>Bark / Telegram / Custom"]
-    end
-
-    UI -->|"NDJSON / ctl"| SOCK
-    CLI -->|"NDJSON"| SOCK
-    NL --> ENG
-    SOCK <--> ENG
-    ENG --> IP
-    ENG --> DNS
-    ENG --> PROV
-    ENG --> WH
+    UI["外部控制台 / LuCI / CLI"] -->|"本地控制接口"| CTL["控制与配置管理"]
+    NET["网卡变动 / 定时巡检"] --> ENG["记录调度与防抖"]
+    CTL <--> ENG
+    ENG --> IP["本机地址获取<br/>网卡 / 公网接口 / 外部命令"]
+    ENG --> DNS["当前解析核对"]
+    ENG --> PROV["DNS 服务商同步<br/>Cloudflare / 阿里云 / 腾讯云"]
+    ENG --> NOTIFY["状态变更通知<br/>Bark / Telegram / Custom"]
 ```
 
 ## 快速使用
 
 ```bash
-# 启动守护进程（可复制 config.example.json 修改后使用）
+# 1. 复制模板并按需修改配置
+cp config.example.json /var/run/rddns/config.json
+
+# 2. 启动守护进程（可通过 --timezone 和 --log-level 覆盖配置）
 rddnsd --config /var/run/rddns/config.json --socket /var/run/rddns/control.sock --timezone Asia/Shanghai
 
-# 通过内置 CLI 调用控制面 API
+# 3. 通过内置命令查看状态与诊断
 rddnsd ctl get_health
-rddnsd ctl list_dns_providers
-rddnsd ctl list_notify_channels
 rddnsd ctl get_status
-rddnsd ctl diagnose_record '{"record":"home_v4"}'
+rddnsd ctl diagnose_record '{"record":"home_cf_v4"}'
+rddnsd ctl test_notify '{"dry_run":true,"event":"ip_updated"}'
 rddnsd ctl reload_config
 ```
 
-完整控制面协议、配置字段与外部集成示例请参阅 [docs/API.md](./docs/API.md)。
+详细配置字段请参阅 [docs/CONFIG.md](./docs/CONFIG.md)，外部集成接口请参阅 [docs/API.md](./docs/API.md)。
 
-## 本地检查与测试
+## 本地构建与测试
 
 ```bash
 cargo fmt --check
