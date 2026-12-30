@@ -616,3 +616,46 @@ fn config_validation_rejects_missing_required_fields_with_clear_errors() {
         .is_ok()
     );
 }
+
+#[test]
+fn debounce_max_cap_prevents_starvation_under_continuous_events() {
+    let cfg = make_cf_config("cf_secret_cap", false);
+    let clock = Arc::new(FakeClock::new(1_700_000_000));
+    let net = Arc::new(FakeNet::with_ip("203.0.113.10"));
+    let dns = Arc::new(FakeDns::with_ip("203.0.113.10"));
+    let http = Arc::new(ScriptedHttp::new(cf_ok_handler));
+    let notifier = Arc::new(CaptureNotifier::new());
+    let redactor = Arc::new(Redactor::default());
+    let logger = Arc::new(Logger::new(LogLevel::Error, Arc::clone(&redactor)));
+
+    let mut engine = Engine::new(
+        cfg,
+        http.clone(),
+        dns,
+        net.clone(),
+        clock.clone(),
+        notifier,
+        redactor,
+        logger,
+    );
+
+    // Initial check -> ok (0 HTTP)
+    engine.tick();
+    assert_eq!(http.call_count(), 0);
+
+    // Continuous flapping every 2s (< debounce_sec=5s) for 32s; max cap is 30s -> must sync once
+    net.set_ip("203.0.113.50");
+    let mut synced = false;
+    for _ in 0..16 {
+        engine.on_net_events(&[NetEvent {
+            device: "pppoe-wan".to_string(),
+        }]);
+        clock.advance_sec(2);
+        if !engine.tick().is_empty() {
+            synced = true;
+            break;
+        }
+    }
+    assert!(synced, "continuous link flapping must not starve debounce");
+    assert_eq!(http.call_count(), 2);
+}

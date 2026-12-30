@@ -403,7 +403,7 @@ fn main() {
             );
         }
 
-        let _ = engine.tick();
+        let _ = engine.tick_one();
 
         if STOP_FLAG.load(Ordering::SeqCst) {
             break;

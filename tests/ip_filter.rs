@@ -367,3 +367,13 @@ fn cmd_ip_source_and_force_family_flag() {
         vec![HttpIpFamily::V4Only, HttpIpFamily::Any]
     );
 }
+
+#[test]
+fn cmd_ip_source_handles_large_stdout_without_pipe_deadlock() {
+    use rddns::core::ip::detect_ip_via_cmd;
+
+    // Outputs >128KB (exceeds typical 64KB OS pipe buffer); must drain without deadlocking
+    let cmd = "printf '203.0.113.77\\n'; head -c 131072 /dev/zero | tr '\\0' 'x'";
+    let ip = detect_ip_via_cmd(cmd, RecordType::A, 3).unwrap();
+    assert_eq!(ip, "203.0.113.77".parse::<IpAddr>().unwrap());
+}

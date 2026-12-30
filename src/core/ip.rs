@@ -5,6 +5,7 @@ use crate::core::traits::{
 use std::fmt;
 use std::io::Read;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::os::unix::io::AsRawFd;
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
@@ -302,8 +303,40 @@ pub fn detect_ip_via_cmd(
             fatal: false,
         })?;
 
+    let mut stdout = child.stdout.take();
+    if let Some(ref s) = stdout {
+        let fd = s.as_raw_fd();
+        unsafe {
+            let flags = libc::fcntl(fd, libc::F_GETFL);
+            if flags >= 0 {
+                let _ = libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK);
+            }
+        }
+    }
+
+    let mut captured = Vec::with_capacity(256);
+    let mut drain_buf = [0u8; 1024];
+    let mut drain_stdout = |s: &mut Option<std::process::ChildStdout>, out: &mut Vec<u8>| {
+        if let Some(pipe) = s.as_mut() {
+            loop {
+                match pipe.read(&mut drain_buf) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        if out.len() < 4096 {
+                            let take = n.min(4096 - out.len());
+                            out.extend_from_slice(&drain_buf[..take]);
+                        }
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
+                    Err(_) => break,
+                }
+            }
+        }
+    };
+
     let deadline = Instant::now() + Duration::from_secs(timeout_sec.max(1));
     let exit_status = loop {
+        drain_stdout(&mut stdout, &mut captured);
         match child.try_wait() {
             Ok(Some(status)) => break status,
             Ok(None) => {
@@ -315,7 +348,7 @@ pub fn detect_ip_via_cmd(
                         fatal: false,
                     });
                 }
-                std::thread::sleep(Duration::from_millis(20));
+                std::thread::sleep(Duration::from_millis(15));
             }
             Err(e) => {
                 let _ = child.kill();
@@ -327,6 +360,8 @@ pub fn detect_ip_via_cmd(
         }
     };
 
+    drain_stdout(&mut stdout, &mut captured);
+
     if !exit_status.success() {
         return Err(IpDetectError {
             message: format!("ip_cmd exited with status {}", exit_status),
@@ -334,10 +369,7 @@ pub fn detect_ip_via_cmd(
         });
     }
 
-    let mut out = String::new();
-    if let Some(stdout) = child.stdout.take() {
-        let _ = stdout.take(4096).read_to_string(&mut out);
-    }
+    let out = String::from_utf8_lossy(&captured);
     let first_line = out.lines().find(|l| !l.trim().is_empty()).unwrap_or("");
     parse_and_validate_ip(first_line, record_type, "ip_cmd").map_err(|message| IpDetectError {
         message,

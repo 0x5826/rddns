@@ -8,6 +8,8 @@ pub const API_VERSION: u32 = 1;
 const MAX_REQUEST_BYTES: u64 = 64 * 1024;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender, SyncSender};
 use std::thread;
 
@@ -26,6 +28,7 @@ pub struct ControlEnvelope {
 pub struct ControlServer {
     socket_path: PathBuf,
     rx: Receiver<ControlEnvelope>,
+    shutdown: Arc<AtomicBool>,
 }
 
 impl ControlServer {
@@ -56,17 +59,32 @@ impl ControlServer {
         })?;
 
         let (tx, rx) = mpsc::channel::<ControlEnvelope>();
-        let wake = std::sync::Arc::new(wake_fn);
+        let wake = Arc::new(wake_fn);
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let shutdown_bg = Arc::clone(&shutdown);
 
         thread::Builder::new()
             .name("rddns-control".to_string())
             .spawn(move || {
                 for incoming in listener.incoming() {
+                    if shutdown_bg.load(Ordering::Relaxed) {
+                        break;
+                    }
                     match incoming {
                         Ok(stream) => {
                             handle_connection(stream, &tx, &*wake);
                         }
-                        Err(_) => break,
+                        Err(e) => match e.kind() {
+                            std::io::ErrorKind::Interrupted
+                            | std::io::ErrorKind::WouldBlock
+                            | std::io::ErrorKind::ConnectionAborted => continue,
+                            _ => {
+                                if shutdown_bg.load(Ordering::Relaxed) {
+                                    break;
+                                }
+                                thread::sleep(std::time::Duration::from_millis(50));
+                            }
+                        },
                     }
                 }
             })
@@ -75,6 +93,7 @@ impl ControlServer {
         Ok(Self {
             socket_path: path,
             rx,
+            shutdown,
         })
     }
 
@@ -85,6 +104,7 @@ impl ControlServer {
 
 impl Drop for ControlServer {
     fn drop(&mut self) {
+        self.shutdown.store(true, Ordering::SeqCst);
         let _ = fs::remove_file(&self.socket_path);
     }
 }

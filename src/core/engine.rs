@@ -12,7 +12,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 type TickIpCacheKey = (IpSource, String, String, RecordType, bool, String, bool);
-type TickIpCache = HashMap<TickIpCacheKey, (IpAddr, String)>;
+type TickIpCache = HashMap<TickIpCacheKey, (u64, IpAddr, String)>;
+const PROBE_CACHE_TTL_MS: u64 = 2_000;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -89,6 +90,7 @@ struct RecordRuntime {
     last_http_code: u16,
     last_error: String,
     debounce_until_ms: Option<u64>,
+    debounce_first_ms: Option<u64>,
     next_scheduled_ms: u64,
     force_pending: bool,
     backoff_notified: bool,
@@ -109,6 +111,7 @@ impl RecordRuntime {
             last_http_code: 0,
             last_error: String::new(),
             debounce_until_ms: None,
+            debounce_first_ms: None,
             next_scheduled_ms: now_mono_ms,
             force_pending: false,
             backoff_notified: false,
@@ -150,6 +153,7 @@ pub struct Engine {
     logger: Arc<Logger>,
     last_good_ip4_url: AtomicUsize,
     last_good_ip6_url: AtomicUsize,
+    probe_cache: TickIpCache,
 }
 
 impl Engine {
@@ -183,6 +187,7 @@ impl Engine {
             logger,
             last_good_ip4_url: AtomicUsize::new(0),
             last_good_ip6_url: AtomicUsize::new(0),
+            probe_cache: HashMap::new(),
         }
     }
 
@@ -239,6 +244,7 @@ impl Engine {
                 }
             }
             if rec.enabled {
+                rt.debounce_first_ms = Some(now_mono);
                 rt.debounce_until_ms = Some(now_mono.saturating_add(debounce_ms));
                 queued.push(rec.id.clone());
             }
@@ -249,6 +255,7 @@ impl Engine {
         self.records = next_records;
         self.last_good_ip4_url.store(0, Ordering::Relaxed);
         self.last_good_ip6_url.store(0, Ordering::Relaxed);
+        self.probe_cache.clear();
         self.logger.info("configuration reloaded");
         queued
     }
@@ -259,6 +266,8 @@ impl Engine {
         }
         let now_mono = self.clock.now_mono_ms();
         let debounce_ms = self.config.global.debounce_sec.saturating_mul(1000);
+        // Cap maximum debounce deferral to prevent starvation under continuous link flapping.
+        let max_defer_ms = debounce_ms.saturating_mul(4).max(30_000);
 
         for ev in events {
             for rt in self.records.values_mut() {
@@ -266,7 +275,10 @@ impl Engine {
                     continue;
                 }
                 if rt.cfg.ip_source == IpSource::Interface && rt.cfg.device == ev.device {
-                    rt.debounce_until_ms = Some(now_mono.saturating_add(debounce_ms));
+                    let first = *rt.debounce_first_ms.get_or_insert(now_mono);
+                    let cap_until = first.saturating_add(max_defer_ms);
+                    let desired = now_mono.saturating_add(debounce_ms).min(cap_until);
+                    rt.debounce_until_ms = Some(desired);
                 }
             }
         }
@@ -285,6 +297,7 @@ impl Engine {
                 }
                 rt.force_pending = true;
                 rt.debounce_until_ms = None;
+                rt.debounce_first_ms = None;
                 rt.next_retry_ts = 0;
                 if rt.state == RecordState::Halted {
                     rt.state = RecordState::Idle;
@@ -362,8 +375,42 @@ impl Engine {
         best
     }
 
-    /// Runs one scheduling pass over all due records. Returns the IDs processed.
-    /// Reuses IP detection results within the same tick across records sharing identical probe parameters.
+    /// Finds the next single due record (prioritizing forced updates).
+    fn next_due_record(&self, now_mono: u64) -> Option<String> {
+        let mut fallback = None;
+        for (id, rt) in &self.records {
+            if !rt.cfg.enabled {
+                continue;
+            }
+            if rt.force_pending {
+                return Some(id.clone());
+            }
+            if rt.state == RecordState::Halted {
+                continue;
+            }
+            if let Some(deb) = rt.debounce_until_ms {
+                if now_mono >= deb && fallback.is_none() {
+                    fallback = Some(id.clone());
+                }
+                continue;
+            }
+            if now_mono >= rt.next_scheduled_ms && fallback.is_none() {
+                fallback = Some(id.clone());
+            }
+        }
+        fallback
+    }
+
+    /// Processes at most one due record so the main loop can promptly handle control RPCs and SIGTERM.
+    pub fn tick_one(&mut self) -> Option<String> {
+        let now_mono = self.clock.now_mono_ms();
+        let id = self.next_due_record(now_mono)?;
+        self.process_record(&id);
+        Some(id)
+    }
+
+    /// Runs one scheduling pass over all currently due records. Returns the IDs processed.
+    /// Reuses IP detection results across records sharing identical probe parameters within the short TTL window.
     pub fn tick(&mut self) -> Vec<String> {
         let now_mono = self.clock.now_mono_ms();
         let due_ids: Vec<String> = self
@@ -383,7 +430,6 @@ impl Engine {
                     if now_mono >= deb {
                         return Some(id.clone());
                     }
-                    // Still within debounce window: wait for debounce to finish.
                     return None;
                 }
                 if now_mono >= rt.next_scheduled_ms {
@@ -393,14 +439,13 @@ impl Engine {
             })
             .collect();
 
-        let mut tick_ip_cache: TickIpCache = HashMap::new();
         for id in &due_ids {
-            self.process_record(id, &mut tick_ip_cache);
+            self.process_record(id);
         }
         due_ids
     }
 
-    fn process_record(&mut self, id: &str, tick_ip_cache: &mut TickIpCache) {
+    fn process_record(&mut self, id: &str) {
         let now_unix = self.clock.now_unix();
         let now_mono = self.clock.now_mono_ms();
 
@@ -410,6 +455,7 @@ impl Engine {
                 let forced = rt.force_pending;
                 rt.force_pending = false;
                 rt.debounce_until_ms = None;
+                rt.debounce_first_ms = None;
                 rt.state = RecordState::Checking;
                 rt.last_check_ts = now_unix;
                 (rt.cfg.clone(), prev, forced, rt.last_synced_ip)
@@ -444,8 +490,17 @@ impl Engine {
             cfg.ipv6_match.clone(),
             cfg.fallback_to_url,
         );
-        let (detected_ip, _source) = if let Some(cached) = tick_ip_cache.get(&cache_key) {
-            cached.clone()
+        let cached_hit = if was_forced {
+            None
+        } else {
+            self.probe_cache
+                .get(&cache_key)
+                .filter(|(ts, _, _)| now_mono.saturating_sub(*ts) <= PROBE_CACHE_TTL_MS)
+                .map(|(_, ip, src)| (*ip, src.clone()))
+        };
+
+        let (detected_ip, _source) = if let Some(cached) = cached_hit {
+            cached
         } else {
             let sticky = match cfg.record_type {
                 RecordType::A => &self.last_good_ip4_url,
@@ -463,7 +518,10 @@ impl Engine {
                 Some(sticky),
             ) {
                 Ok(res) => {
-                    tick_ip_cache.insert(cache_key, res.clone());
+                    self.probe_cache
+                        .retain(|_, (ts, _, _)| now_mono.saturating_sub(*ts) <= PROBE_CACHE_TTL_MS);
+                    self.probe_cache
+                        .insert(cache_key, (now_mono, res.0, res.1.clone()));
                     res
                 }
                 Err(err) => {
@@ -865,6 +923,8 @@ fn reset_error_state(rt: &mut RecordRuntime, now_mono_ms: u64) {
     rt.next_retry_ts = 0;
     rt.last_error.clear();
     rt.backoff_notified = false;
+    rt.debounce_until_ms = None;
+    rt.debounce_first_ms = None;
     rt.next_scheduled_ms = now_mono_ms;
 }
 

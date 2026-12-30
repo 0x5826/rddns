@@ -46,6 +46,17 @@ mod linux_impl {
                 ));
             }
 
+            let rcvbuf: libc::c_int = 65536;
+            unsafe {
+                libc::setsockopt(
+                    fd,
+                    libc::SOL_SOCKET,
+                    libc::SO_RCVBUF,
+                    (&rcvbuf as *const libc::c_int).cast(),
+                    mem::size_of::<libc::c_int>() as libc::socklen_t,
+                );
+            }
+
             let mut addr: libc::sockaddr_nl = unsafe { mem::zeroed() };
             addr.nl_family = libc::AF_NETLINK as u16;
             addr.nl_pid = 0;
@@ -138,6 +149,7 @@ mod linux_impl {
                         let err = io::Error::last_os_error();
                         if err.kind() == io::ErrorKind::WouldBlock
                             || err.kind() == io::ErrorKind::Interrupted
+                            || err.raw_os_error() == Some(libc::ENOBUFS)
                         {
                             break;
                         }
