@@ -83,6 +83,7 @@ struct RecordRuntime {
     detected_ip: Option<IpAddr>,
     dns_ip: Option<IpAddr>,
     last_synced_ip: Option<IpAddr>,
+    last_provider_verify_mono_ms: Option<u64>,
     last_check_ts: u64,
     last_update_ts: u64,
     next_retry_ts: u64,
@@ -104,6 +105,7 @@ impl RecordRuntime {
             detected_ip: None,
             dns_ip: None,
             last_synced_ip: None,
+            last_provider_verify_mono_ms: None,
             last_check_ts: 0,
             last_update_ts: 0,
             next_retry_ts: 0,
@@ -241,6 +243,8 @@ impl Engine {
                 if same_target {
                     rt.last_synced_ip = old.last_synced_ip;
                     rt.last_update_ts = old.last_update_ts;
+                    rt.dns_ip = old.dns_ip;
+                    rt.last_provider_verify_mono_ms = old.last_provider_verify_mono_ms;
                 }
             }
             if rec.enabled {
@@ -449,19 +453,26 @@ impl Engine {
         let now_unix = self.clock.now_unix();
         let now_mono = self.clock.now_mono_ms();
 
-        let (cfg, prev_state, was_forced, last_synced_ip) = match self.records.get_mut(id) {
-            Some(rt) => {
-                let prev = rt.state;
-                let forced = rt.force_pending;
-                rt.force_pending = false;
-                rt.debounce_until_ms = None;
-                rt.debounce_first_ms = None;
-                rt.state = RecordState::Checking;
-                rt.last_check_ts = now_unix;
-                (rt.cfg.clone(), prev, forced, rt.last_synced_ip)
-            }
-            None => return,
-        };
+        let (cfg, prev_state, was_forced, last_synced_ip, last_provider_verify_mono_ms) =
+            match self.records.get_mut(id) {
+                Some(rt) => {
+                    let prev = rt.state;
+                    let forced = rt.force_pending;
+                    rt.force_pending = false;
+                    rt.debounce_until_ms = None;
+                    rt.debounce_first_ms = None;
+                    rt.state = RecordState::Checking;
+                    rt.last_check_ts = now_unix;
+                    (
+                        rt.cfg.clone(),
+                        prev,
+                        forced,
+                        rt.last_synced_ip,
+                        rt.last_provider_verify_mono_ms,
+                    )
+                }
+                None => return,
+            };
 
         let provider = match get_provider(&cfg.provider) {
             Some(p) => p,
@@ -539,11 +550,28 @@ impl Engine {
             rt.detected_ip = Some(detected_ip);
         }
 
+        let cooldown_ms = self
+            .config
+            .global
+            .provider_verify_cooldown_sec
+            .saturating_mul(1000);
+        let in_verify_cooldown = !cfg.proxied
+            && !was_forced
+            && last_synced_ip == Some(detected_ip)
+            && cooldown_ms > 0
+            && last_provider_verify_mono_ms
+                .map(|ts| now_mono.saturating_sub(ts) < cooldown_ms)
+                .unwrap_or(false);
+
         // Resolve current DNS record (best-effort when proxied or record may not exist yet).
         let resolved_ips = match self.dns.resolve(&cfg.domain, cfg.record_type) {
             Ok(ips) => {
+                let ips_match = ips.contains(&detected_ip);
                 if let Some(rt) = self.records.get_mut(id) {
-                    rt.dns_ip = ips.first().copied();
+                    // Avoid reverting dns_ip back to a stale recursive cache value during cooldown.
+                    if !in_verify_cooldown || ips_match {
+                        rt.dns_ip = ips.first().copied();
+                    }
                 }
                 Some(ips)
             }
@@ -563,20 +591,23 @@ impl Engine {
 
         // Short-circuit: 0 HTTP calls when unchanged.
         // For proxied Cloudflare records, DNS resolves to edge IP, so rely on last_synced_ip.
+        // For non-proxied records, skip repeat provider GET while inside verify cooldown.
         let can_short_circuit = if cfg.proxied {
             !was_forced && last_synced_ip == Some(detected_ip)
         } else {
-            !was_forced && last_synced_ip == Some(detected_ip) && dns_matches
+            !was_forced
+                && last_synced_ip == Some(detected_ip)
+                && (dns_matches || in_verify_cooldown)
         };
 
         if can_short_circuit {
-            self.mark_ok(id, prev_state, detected_ip, None, 0, false);
+            self.mark_ok(id, prev_state, detected_ip, None, 0, false, false);
             return;
         }
 
         // Also short-circuit on cold start if non-proxied DNS already matches detected_ip.
         if !was_forced && !cfg.proxied && last_synced_ip.is_none() && dns_matches {
-            self.mark_ok(id, prev_state, detected_ip, None, 0, false);
+            self.mark_ok(id, prev_state, detected_ip, None, 0, false, false);
             return;
         }
 
@@ -600,6 +631,7 @@ impl Engine {
                     outcome.old_ip,
                     outcome.http_status,
                     changed,
+                    true,
                 );
                 if changed {
                     self.logger.info(&format!(
@@ -619,10 +651,9 @@ impl Engine {
                 }
             }
         }
-
-        let _ = now_mono;
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn mark_ok(
         &mut self,
         id: &str,
@@ -631,6 +662,7 @@ impl Engine {
         old_ip: Option<String>,
         http_status: u16,
         changed: bool,
+        verified_by_provider: bool,
     ) {
         let now_unix = self.clock.now_unix();
         let now_mono = self.clock.now_mono_ms();
@@ -643,11 +675,12 @@ impl Engine {
 
         rt.state = RecordState::Ok;
         rt.last_synced_ip = Some(ip);
+        if verified_by_provider && !rt.cfg.proxied {
+            rt.dns_ip = Some(ip);
+            rt.last_provider_verify_mono_ms = Some(now_mono);
+        }
         if changed {
             rt.last_update_ts = now_unix;
-            if !rt.cfg.proxied {
-                rt.dns_ip = Some(ip);
-            }
         }
         if http_status > 0 {
             rt.last_http_code = http_status;
@@ -925,6 +958,7 @@ fn reset_error_state(rt: &mut RecordRuntime, now_mono_ms: u64) {
     rt.backoff_notified = false;
     rt.debounce_until_ms = None;
     rt.debounce_first_ms = None;
+    rt.last_provider_verify_mono_ms = None;
     rt.next_scheduled_ms = now_mono_ms;
 }
 

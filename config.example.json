@@ -7,6 +7,7 @@
     "http_timeout": 15,
     "dns_timeout": 3,
     "max_backoff": 3600,
+    "provider_verify_cooldown_sec": 1800,
     "ca_file": "",
     "dns_servers": [],
     "ip4_urls": [

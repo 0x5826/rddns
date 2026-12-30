@@ -1,6 +1,6 @@
 [package]
 name = "rddns"
-version = "2026.12.30"
+version = "2026.12.30-r1"
 edition = "2024"
 license-file = "LICENSE"
 description = "Lightweight static Rust DDNS daemon with real-time network monitoring and control API"

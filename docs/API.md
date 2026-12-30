@@ -91,7 +91,7 @@ rddnsd ctl test_notify '{"dry_run":false,"event":"ip_updated"}'
 - **响应 `data`**：
   ```json
   {
-    "version": "2026.12.30",
+    "version": "2026.12.30-r1",
     "uptime_sec": 86420,
     "record_count": 2,
     "ok_count": 2,
@@ -197,7 +197,7 @@ rddnsd ctl test_notify '{"dry_run":false,"event":"ip_updated"}'
 - **响应 `data`**：
   ```json
   {
-    "version": "2026.12.30",
+    "version": "2026.12.30-r1",
     "uptime_sec": 86420,
     "records": {
       "home_v4": {
@@ -218,6 +218,8 @@ rddnsd ctl test_notify '{"dry_run":false,"event":"ip_updated"}'
     }
   }
   ```
+
+> **字段说明（`dns_ip`）**：对于非代理记录（`proxied: false`），当递归 DNS 与本机探测 IP 不一致并经服务商 API 权威核验后（无论 `Created` / `Updated` 还是 `Noop`），`dns_ip` 会被刷新为服务商权威值；在 `global.provider_verify_cooldown_sec` 冷却期内即使递归 DNS 缓存尚未过期也不会被旧值覆盖，且不会重复查询服务商 API。代理记录（`proxied: true`）保持展示 DNS 解析到的边缘 IP，不会被源站 IP 覆盖。`diagnose_record` 仍保留三步原始观测值（本机探测 / 递归 DNS / 服务商权威记录）。
 
 #### `state` 枚举值说明
 

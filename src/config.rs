@@ -27,6 +27,8 @@ pub struct GlobalConfig {
     pub dns_timeout: u64,
     #[serde(default = "default_max_backoff")]
     pub max_backoff: u64,
+    #[serde(default = "default_provider_verify_cooldown_sec")]
+    pub provider_verify_cooldown_sec: u64,
     #[serde(default)]
     pub ca_file: String,
     #[serde(default)]
@@ -53,6 +55,7 @@ impl Default for GlobalConfig {
             http_timeout: default_http_timeout(),
             dns_timeout: default_dns_timeout(),
             max_backoff: default_max_backoff(),
+            provider_verify_cooldown_sec: default_provider_verify_cooldown_sec(),
             ca_file: String::new(),
             dns_servers: Vec::new(),
             ip4_urls: default_ip4_urls(),
@@ -217,6 +220,10 @@ fn default_dns_timeout() -> u64 {
 
 fn default_max_backoff() -> u64 {
     3600
+}
+
+fn default_provider_verify_cooldown_sec() -> u64 {
+    1800
 }
 
 fn default_ip4_urls() -> Vec<String> {

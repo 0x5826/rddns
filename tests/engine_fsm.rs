@@ -659,3 +659,232 @@ fn debounce_max_cap_prevents_starvation_under_continuous_events() {
     assert!(synced, "continuous link flapping must not starve debounce");
     assert_eq!(http.call_count(), 2);
 }
+
+#[test]
+fn noop_provider_verify_refreshes_dns_ip_and_cooldown_skips_repeat_get() {
+    let mut cfg = make_cf_config("cf_secret_noop", false);
+    cfg.global.check_interval = 600;
+    cfg.global.provider_verify_cooldown_sec = 1800;
+
+    let clock = Arc::new(FakeClock::new(1_700_000_000));
+    let net = Arc::new(FakeNet::with_ip("203.0.113.20"));
+    // Recursive DNS still serves stale old IP
+    let dns = Arc::new(FakeDns::with_ip("203.0.113.10"));
+    let http = Arc::new(ScriptedHttp::new(|req| {
+        if req.method == rddns::core::traits::HttpMethod::Get {
+            let body = json!({
+                "success": true,
+                "errors": [],
+                "result": [{
+                    "id": "rec_1",
+                    "name": "home.example.com",
+                    "type": "A",
+                    "content": "203.0.113.20",
+                    "ttl": 300,
+                    "proxied": false
+                }]
+            });
+            Ok(HttpResponse {
+                status: 200,
+                headers: vec![],
+                body: serde_json::to_vec(&body).unwrap(),
+            })
+        } else {
+            let body = json!({
+                "success": true,
+                "errors": [],
+                "result": {
+                    "id": "rec_1",
+                    "name": "home.example.com",
+                    "type": "A",
+                    "content": "203.0.113.30",
+                    "ttl": 300,
+                    "proxied": false
+                }
+            });
+            Ok(HttpResponse {
+                status: 200,
+                headers: vec![],
+                body: serde_json::to_vec(&body).unwrap(),
+            })
+        }
+    }));
+    let notifier = Arc::new(CaptureNotifier::new());
+    let redactor = Arc::new(Redactor::default());
+    let logger = Arc::new(Logger::new(LogLevel::Error, Arc::clone(&redactor)));
+
+    let mut engine = Engine::new(
+        cfg,
+        http.clone(),
+        dns,
+        net.clone(),
+        clock.clone(),
+        notifier.clone(),
+        redactor,
+        logger,
+    );
+
+    // Cold start: DNS mismatch -> 1 provider GET confirms Noop
+    engine.tick();
+    assert_eq!(http.call_count(), 1);
+    let st1 = engine.status().records["home_v4"].clone();
+    assert_eq!(st1.state, RecordState::Ok);
+    assert_eq!(st1.detected_ip, "203.0.113.20");
+    assert_eq!(st1.dns_ip, "203.0.113.20");
+    assert_eq!(st1.last_update_ts, 0);
+    assert!(notifier.take().is_empty());
+
+    // Inside cooldown (t=601s, t=1202s): skip repeat GET and keep authoritative dns_ip
+    clock.advance_sec(601);
+    engine.tick();
+    assert_eq!(http.call_count(), 1);
+    assert_eq!(engine.status().records["home_v4"].dns_ip, "203.0.113.20");
+
+    clock.advance_sec(601);
+    engine.tick();
+    assert_eq!(http.call_count(), 1);
+    assert_eq!(engine.status().records["home_v4"].dns_ip, "203.0.113.20");
+
+    // Cooldown expired (t=1803s >= 1800s): re-verify with provider GET (Noop)
+    clock.advance_sec(601);
+    engine.tick();
+    assert_eq!(http.call_count(), 2);
+    let st4 = engine.status().records["home_v4"].clone();
+    assert_eq!(st4.dns_ip, "203.0.113.20");
+    assert_eq!(st4.last_update_ts, 0);
+    assert!(notifier.take().is_empty());
+
+    // Within renewed cooldown (t=2404s): suppressed again
+    clock.advance_sec(601);
+    engine.tick();
+    assert_eq!(http.call_count(), 2);
+
+    // Reloading the same target during cooldown keeps both cooldown and authoritative dns_ip
+    let mut reloaded_cfg = make_cf_config("cf_secret_noop", false);
+    reloaded_cfg.global.check_interval = 600;
+    reloaded_cfg.global.provider_verify_cooldown_sec = 1800;
+    engine.reload(reloaded_cfg);
+    clock.advance_sec(6);
+    engine.tick();
+    assert_eq!(http.call_count(), 2);
+    assert_eq!(engine.status().records["home_v4"].dns_ip, "203.0.113.20");
+
+    // Force sync bypasses cooldown immediately
+    engine.force_update(Some("home_v4")).unwrap();
+    engine.tick();
+    assert_eq!(http.call_count(), 3);
+    assert_eq!(engine.status().records["home_v4"].dns_ip, "203.0.113.20");
+
+    // Detected IP change bypasses cooldown immediately (GET + PUT)
+    net.set_ip("203.0.113.30");
+    clock.advance_sec(601);
+    engine.tick();
+    assert_eq!(http.call_count(), 5);
+    let st_final = engine.status().records["home_v4"].clone();
+    assert_eq!(st_final.detected_ip, "203.0.113.30");
+    assert_eq!(st_final.dns_ip, "203.0.113.30");
+    assert!(st_final.last_update_ts > 0);
+    let evs = notifier.take();
+    assert_eq!(evs.len(), 1);
+    assert_eq!(evs[0].event, NotifyEventKind::IpUpdated);
+}
+
+#[test]
+fn proxied_record_keeps_edge_dns_ip_after_provider_verify() {
+    let cfg = make_cf_config("cf_secret_proxied_noop", true);
+    let clock = Arc::new(FakeClock::new(1_700_000_000));
+    let net = Arc::new(FakeNet::with_ip("203.0.113.20"));
+    let dns = Arc::new(FakeDns::with_ip("104.21.10.5"));
+    let http = Arc::new(ScriptedHttp::new(|_| {
+        let body = json!({
+            "success": true,
+            "errors": [],
+            "result": [{
+                "id": "rec_1",
+                "name": "home.example.com",
+                "type": "A",
+                "content": "203.0.113.20",
+                "ttl": 300,
+                "proxied": true
+            }]
+        });
+        Ok(HttpResponse {
+            status: 200,
+            headers: vec![],
+            body: serde_json::to_vec(&body).unwrap(),
+        })
+    }));
+    let notifier = Arc::new(CaptureNotifier::new());
+    let redactor = Arc::new(Redactor::default());
+    let logger = Arc::new(Logger::new(LogLevel::Error, Arc::clone(&redactor)));
+
+    let mut engine = Engine::new(
+        cfg,
+        http.clone(),
+        dns,
+        net,
+        clock,
+        notifier,
+        redactor,
+        logger,
+    );
+
+    engine.tick();
+    assert_eq!(http.call_count(), 1);
+    let st = engine.status().records["home_v4"].clone();
+    assert_eq!(st.state, RecordState::Ok);
+    assert_eq!(st.detected_ip, "203.0.113.20");
+    assert_eq!(st.dns_ip, "104.21.10.5");
+}
+
+#[test]
+fn provider_verify_cooldown_default_and_zero_disable() {
+    let default_cfg = Config::from_json_str("{}").unwrap();
+    assert_eq!(default_cfg.global.provider_verify_cooldown_sec, 1800);
+
+    let mut cfg = make_cf_config("cf_secret_zero_cd", false);
+    cfg.global.provider_verify_cooldown_sec = 0;
+
+    let clock = Arc::new(FakeClock::new(1_700_000_000));
+    let net = Arc::new(FakeNet::with_ip("203.0.113.20"));
+    let dns = Arc::new(FakeDns::with_ip("203.0.113.10"));
+    let http = Arc::new(ScriptedHttp::new(|_| {
+        let body = json!({
+            "success": true,
+            "errors": [],
+            "result": [{
+                "id": "rec_1",
+                "name": "home.example.com",
+                "type": "A",
+                "content": "203.0.113.20",
+                "ttl": 300,
+                "proxied": false
+            }]
+        });
+        Ok(HttpResponse {
+            status: 200,
+            headers: vec![],
+            body: serde_json::to_vec(&body).unwrap(),
+        })
+    }));
+    let notifier = Arc::new(CaptureNotifier::new());
+    let redactor = Arc::new(Redactor::default());
+    let logger = Arc::new(Logger::new(LogLevel::Error, Arc::clone(&redactor)));
+
+    let mut engine = Engine::new(
+        cfg,
+        http.clone(),
+        dns,
+        net,
+        clock.clone(),
+        notifier,
+        redactor,
+        logger,
+    );
+
+    engine.tick();
+    assert_eq!(http.call_count(), 1);
+    clock.advance_sec(601);
+    engine.tick();
+    assert_eq!(http.call_count(), 2);
+}

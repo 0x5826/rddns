@@ -32,6 +32,7 @@ rddnsd [--config <path>] [--socket <path>] [--timezone <tz>] [--log-level <level
 | `http_timeout` | u64 | 否 | `15` | DNS API、URL 探测与 `ip_cmd` 超时上限（秒），必须 `> 0` |
 | `dns_timeout` | u64 | 否 | `3` | 单次 UDP DNS 解析超时（秒），必须 `> 0` |
 | `max_backoff` | u64 | 否 | `3600` | 临时故障指数退避上限（秒），必须 `>= 30` |
+| `provider_verify_cooldown_sec` | u64 | 否 | `1800` | 非代理记录经服务商权威核验一致后的冷却期（秒）；冷却期内即使递归 DNS 仍返回旧缓存也跳过重复查询服务商 API，且不将状态 `dns_ip` 回退为旧缓存值。设为 `0` 表示关闭冷却 |
 | `ca_file` | string | 否 | `""` | 主链路可选自定义 PEM CA 文件路径；为空时使用内置 `webpki-roots`；非空时校验文件必须存在 |
 | `dns_servers` | string[] | 否 | `[]` | 上游 UDP DNS 服务器（如 `["1.1.1.1:53", "223.5.5.5"]`）；为空时读取 `/etc/resolv.conf`，并在末尾自动追加内置公共 DNS 兜底与 `Last-Good-First` 记忆 |
 | `ip4_urls` | string[] | 否 | `["https://4.ipw.cn", "https://myip4.ipip.net", "https://ddns.oray.com/checkip", "https://ip.3322.net"]` | IPv4 URL 探测源列表（须 `http://` 或 `https://` 开头），默认采用国内直连源并支持从带前后文/HTML 文本中提取公网 IP，支持 `Last-Good-First` 轮转 |
