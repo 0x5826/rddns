@@ -1,0 +1,232 @@
+use rddns::config::RecordType;
+use rddns::core::ip::{
+    detect_ip_via_urls, is_global_unicast_ipv6, is_public_ipv4, select_ipv4_from_addrs,
+    select_ipv6_from_addrs,
+};
+use rddns::core::traits::{HttpClient, HttpError, HttpRequest, HttpResponse, InterfaceAddr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::sync::Mutex;
+
+struct MockUrlHttp {
+    responses: Mutex<Vec<Result<HttpResponse, HttpError>>>,
+    seen_urls: Mutex<Vec<String>>,
+}
+
+impl MockUrlHttp {
+    fn new(responses: Vec<Result<HttpResponse, HttpError>>) -> Self {
+        Self {
+            responses: Mutex::new(responses),
+            seen_urls: Mutex::new(Vec::new()),
+        }
+    }
+}
+
+impl HttpClient for MockUrlHttp {
+    fn execute(&self, req: &HttpRequest) -> Result<HttpResponse, HttpError> {
+        self.seen_urls.lock().unwrap().push(req.url.clone());
+        self.responses.lock().unwrap().remove(0)
+    }
+}
+
+#[test]
+fn ipv4_private_and_cgnat_rejected() {
+    let blocked = [
+        "10.0.0.1",
+        "172.16.0.1",
+        "172.31.255.254",
+        "192.168.1.1",
+        "100.64.0.1",
+        "100.127.255.254",
+        "127.0.0.1",
+        "169.254.1.1",
+        "0.0.0.0",
+        "224.0.0.1",
+    ];
+    for s in blocked {
+        let ip: Ipv4Addr = s.parse().unwrap();
+        assert!(!is_public_ipv4(ip), "{} should be rejected", s);
+    }
+
+    let allowed = [
+        "1.1.1.1",
+        "100.63.255.255",
+        "100.128.0.1",
+        "172.32.0.1",
+        "203.0.113.10",
+    ];
+    for s in allowed {
+        let ip: Ipv4Addr = s.parse().unwrap();
+        assert!(is_public_ipv4(ip), "{} should be accepted", s);
+    }
+
+    let addrs = vec![InterfaceAddr {
+        ip: IpAddr::V4("100.64.10.2".parse().unwrap()),
+        prefix_len: 32,
+        preferred_lft: u32::MAX,
+        valid_lft: u32::MAX,
+        is_temporary: false,
+        is_deprecated: false,
+    }];
+    let err = select_ipv4_from_addrs(&addrs, "pppoe-wan").unwrap_err();
+    assert!(err.message.contains("switch ip_source to url"));
+}
+
+#[test]
+fn ipv6_filtering_and_eui64_preference() {
+    assert!(!is_global_unicast_ipv6("fe80::1".parse().unwrap()));
+    assert!(!is_global_unicast_ipv6("fc00::1".parse().unwrap()));
+    assert!(!is_global_unicast_ipv6("fd12:3456::1".parse().unwrap()));
+    assert!(!is_global_unicast_ipv6("::1".parse().unwrap()));
+    assert!(is_global_unicast_ipv6("240e:3b0::1".parse().unwrap()));
+
+    let addrs = vec![
+        // Link-local -> ignored
+        InterfaceAddr {
+            ip: IpAddr::V6("fe80::1".parse().unwrap()),
+            prefix_len: 64,
+            preferred_lft: u32::MAX,
+            valid_lft: u32::MAX,
+            is_temporary: false,
+            is_deprecated: false,
+        },
+        // ULA -> ignored
+        InterfaceAddr {
+            ip: IpAddr::V6("fd00::1".parse().unwrap()),
+            prefix_len: 64,
+            preferred_lft: 3600,
+            valid_lft: 7200,
+            is_temporary: false,
+            is_deprecated: false,
+        },
+        // Deprecated global -> ignored
+        InterfaceAddr {
+            ip: IpAddr::V6("240e:3b0::dead".parse().unwrap()),
+            prefix_len: 64,
+            preferred_lft: 0,
+            valid_lft: 99999,
+            is_temporary: false,
+            is_deprecated: true,
+        },
+        // Temporary global with longer valid_lft
+        InterfaceAddr {
+            ip: IpAddr::V6("240e:3b0::cafe".parse().unwrap()),
+            prefix_len: 64,
+            preferred_lft: 3600,
+            valid_lft: 86400,
+            is_temporary: true,
+            is_deprecated: false,
+        },
+        // Stable EUI-64 global with shorter valid_lft
+        InterfaceAddr {
+            ip: IpAddr::V6("240e:3b0::1111".parse().unwrap()),
+            prefix_len: 64,
+            preferred_lft: 1800,
+            valid_lft: 7200,
+            is_temporary: false,
+            is_deprecated: false,
+        },
+        // Stable EUI-64 global with longest valid_lft among stable
+        InterfaceAddr {
+            ip: IpAddr::V6("240e:3b0::2222".parse().unwrap()),
+            prefix_len: 64,
+            preferred_lft: 1800,
+            valid_lft: 14400,
+            is_temporary: false,
+            is_deprecated: false,
+        },
+    ];
+
+    // prefer_eui64 = true -> skips temporary, picks longest-lived stable
+    let chosen_stable = select_ipv6_from_addrs(&addrs, "eth0", true).unwrap();
+    assert_eq!(chosen_stable, "240e:3b0::2222".parse::<Ipv6Addr>().unwrap());
+
+    // prefer_eui64 = false -> picks longest-lived valid global (temp has 86400)
+    let chosen_any = select_ipv6_from_addrs(&addrs, "eth0", false).unwrap();
+    assert_eq!(chosen_any, "240e:3b0::cafe".parse::<Ipv6Addr>().unwrap());
+}
+
+#[test]
+fn url_probe_short_circuits_and_validates_family() {
+    let http = MockUrlHttp::new(vec![
+        // First URL returns IPv6 for an A record -> mismatch, try next
+        Ok(HttpResponse {
+            status: 200,
+            headers: vec![],
+            body: b"240e:3b0::1\n".to_vec(),
+        }),
+        // Second URL returns valid public IPv4 -> short-circuit, third URL never called
+        Ok(HttpResponse {
+            status: 200,
+            headers: vec![],
+            body: b"  203.0.113.42 \r\n".to_vec(),
+        }),
+    ]);
+
+    let urls = vec![
+        "https://bad-family.example".to_string(),
+        "https://4.ipw.cn".to_string(),
+        "https://should-not-be-called.example".to_string(),
+    ];
+
+    let (ip, src) = detect_ip_via_urls(&http, &urls, RecordType::A, 5).unwrap();
+    assert_eq!(ip, "203.0.113.42".parse::<IpAddr>().unwrap());
+    assert_eq!(src, "https://4.ipw.cn");
+    assert_eq!(http.seen_urls.lock().unwrap().len(), 2);
+}
+
+#[test]
+fn interface_private_ip_falls_back_to_url_when_enabled() {
+    use rddns::config::{Credentials, IpSource, RecordConfig};
+    use rddns::core::ip::detect_record_ip;
+    use rddns::core::traits::{NetEvent, NetMonitor};
+    use std::time::Duration;
+
+    struct PrivateNet;
+    impl NetMonitor for PrivateNet {
+        fn get_addrs(&self, _device: &str) -> Result<Vec<InterfaceAddr>, String> {
+            Ok(vec![InterfaceAddr {
+                ip: IpAddr::V4("192.168.10.131".parse().unwrap()),
+                prefix_len: 24,
+                preferred_lft: u32::MAX,
+                valid_lft: u32::MAX,
+                is_temporary: false,
+                is_deprecated: false,
+            }])
+        }
+        fn poll_events(&self, _timeout: Duration) -> Result<Vec<NetEvent>, String> {
+            Ok(Vec::new())
+        }
+    }
+
+    let rec = RecordConfig {
+        id: "r1".to_string(),
+        enabled: true,
+        provider: "cloudflare".to_string(),
+        domain: "home.example.com".to_string(),
+        zone: String::new(),
+        record_type: RecordType::A,
+        ip_source: IpSource::Interface,
+        device: "eth0".to_string(),
+        fallback_to_url: true,
+        prefer_eui64: false,
+        ttl: 300,
+        proxied: false,
+        credentials: Credentials::default(),
+    };
+    let http = MockUrlHttp::new(vec![
+        Err(HttpError::Timeout("primary timed out".to_string())),
+        Ok(HttpResponse {
+            status: 200,
+            headers: vec![],
+            body: b"203.0.113.88\n".to_vec(),
+        }),
+    ]);
+    let urls = vec![
+        "https://4.ipw.cn".to_string(),
+        "https://api4.ipify.org".to_string(),
+    ];
+
+    let (ip, src) = detect_record_ip(&rec, &urls, &[], 5, &PrivateNet, &http).unwrap();
+    assert_eq!(ip, "203.0.113.88".parse::<IpAddr>().unwrap());
+    assert!(src.starts_with("fallback via https://api4.ipify.org"));
+}
