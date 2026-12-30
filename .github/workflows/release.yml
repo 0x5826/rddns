@@ -119,6 +119,7 @@ jobs:
       - name: Create GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
         run: |
           TAG="${GITHUB_REF_NAME}"
           cat <<EOF > release_notes.md
@@ -135,5 +136,6 @@ jobs:
           Verify checksums with \`sha256sum -c SHA256SUMS.txt\`.
           EOF
           gh release create "${TAG}" artifacts/* \
+            --repo "${GITHUB_REPOSITORY}" \
             --title "rddns ${TAG}" \
             --notes-file release_notes.md
