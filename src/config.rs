@@ -222,16 +222,16 @@ fn default_max_backoff() -> u64 {
 fn default_ip4_urls() -> Vec<String> {
     vec![
         "https://4.ipw.cn".to_string(),
-        "https://api4.ipify.org".to_string(),
-        "https://ipv4.icanhazip.com".to_string(),
+        "https://myip4.ipip.net".to_string(),
+        "https://ddns.oray.com/checkip".to_string(),
+        "https://ip.3322.net".to_string(),
     ]
 }
 
 fn default_ip6_urls() -> Vec<String> {
     vec![
         "https://6.ipw.cn".to_string(),
-        "https://api6.ipify.org".to_string(),
-        "https://ipv6.icanhazip.com".to_string(),
+        "https://speed.neu6.edu.cn/getIP.php".to_string(),
     ]
 }
 

@@ -254,29 +254,104 @@ fn parse_and_validate_ip(
     source: &str,
 ) -> Result<IpAddr, String> {
     let trimmed = raw.trim();
-    match trimmed.parse::<IpAddr>() {
-        Ok(IpAddr::V4(v4)) if record_type == RecordType::A => {
-            if is_public_ipv4(v4) {
-                Ok(IpAddr::V4(v4))
-            } else {
-                Err(format!("{}: non-public IPv4 {}", source, v4))
+    if let Ok(ip) = trimmed.parse::<IpAddr>() {
+        return match ip {
+            IpAddr::V4(v4) if record_type == RecordType::A => {
+                if is_public_ipv4(v4) {
+                    Ok(IpAddr::V4(v4))
+                } else {
+                    Err(format!("{}: non-public IPv4 {}", source, v4))
+                }
             }
-        }
-        Ok(IpAddr::V6(v6)) if record_type == RecordType::AAAA => {
-            if is_global_unicast_ipv6(v6) {
-                Ok(IpAddr::V6(v6))
-            } else {
-                Err(format!("{}: non-global IPv6 {}", source, v6))
+            IpAddr::V6(v6) if record_type == RecordType::AAAA => {
+                if is_global_unicast_ipv6(v6) {
+                    Ok(IpAddr::V6(v6))
+                } else {
+                    Err(format!("{}: non-global IPv6 {}", source, v6))
+                }
             }
-        }
-        Ok(other) => Err(format!(
-            "{}: family mismatch (got {}, expected {})",
-            source,
-            other,
-            record_type.as_str()
-        )),
-        Err(_) => Err(format!("{}: invalid ip response", source)),
+            other => Err(format!(
+                "{}: family mismatch (got {}, expected {})",
+                source,
+                other,
+                record_type.as_str()
+            )),
+        };
     }
+
+    extract_public_ip_from_text(trimmed, record_type, source)
+}
+
+fn extract_public_ip_from_text(
+    text: &str,
+    record_type: RecordType,
+    source: &str,
+) -> Result<IpAddr, String> {
+    let bytes = text.as_bytes();
+    let mut i = 0usize;
+    let mut last_rejected: Option<String> = None;
+
+    match record_type {
+        RecordType::A => {
+            while i < bytes.len() {
+                if bytes[i].is_ascii_digit() {
+                    let start = i;
+                    while i < bytes.len() && (bytes[i].is_ascii_digit() || bytes[i] == b'.') {
+                        i += 1;
+                    }
+                    let token = text[start..i].trim_matches('.');
+                    if token.bytes().filter(|&b| b == b'.').count() == 3
+                        && let Ok(v4) = token.parse::<Ipv4Addr>()
+                    {
+                        if is_public_ipv4(v4) {
+                            return Ok(IpAddr::V4(v4));
+                        }
+                        last_rejected = Some(format!("{}: non-public IPv4 {}", source, v4));
+                    }
+                } else {
+                    i += 1;
+                }
+            }
+        }
+        RecordType::AAAA => {
+            while i < bytes.len() {
+                if bytes[i].is_ascii_hexdigit() || bytes[i] == b':' {
+                    let start = i;
+                    while i < bytes.len()
+                        && (bytes[i].is_ascii_hexdigit() || bytes[i] == b':' || bytes[i] == b'.')
+                    {
+                        i += 1;
+                    }
+                    let mut token = text[start..i].trim_matches('.');
+                    // If the run started mid-identifier (e.g. "IPv6:240e:..."), drop the word's trailing hex prefix.
+                    if start > 0
+                        && bytes[start - 1].is_ascii_alphanumeric()
+                        && let Some(colon_pos) = token.find(':')
+                    {
+                        token = &token[colon_pos + 1..];
+                    }
+                    if token.starts_with(':') && !token.starts_with("::") {
+                        token = &token[1..];
+                    }
+                    if token.ends_with(':') && !token.ends_with("::") {
+                        token = &token[..token.len() - 1];
+                    }
+                    if token.bytes().filter(|&b| b == b':').count() >= 2
+                        && let Ok(v6) = token.parse::<Ipv6Addr>()
+                    {
+                        if is_global_unicast_ipv6(v6) {
+                            return Ok(IpAddr::V6(v6));
+                        }
+                        last_rejected = Some(format!("{}: non-global IPv6 {}", source, v6));
+                    }
+                } else {
+                    i += 1;
+                }
+            }
+        }
+    }
+
+    Err(last_rejected.unwrap_or_else(|| format!("{}: invalid ip response", source)))
 }
 
 pub fn detect_ip_via_cmd(

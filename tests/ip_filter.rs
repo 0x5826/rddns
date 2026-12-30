@@ -377,3 +377,68 @@ fn cmd_ip_source_handles_large_stdout_without_pipe_deadlock() {
     let ip = detect_ip_via_cmd(cmd, RecordType::A, 3).unwrap();
     assert_eq!(ip, "203.0.113.77".parse::<IpAddr>().unwrap());
 }
+
+#[test]
+fn url_probe_extracts_ip_from_cn_wrapped_text_and_html() {
+    // 1. myip4.ipip.net style Chinese text
+    let http_ipip = MockUrlHttp::new(vec![Ok(HttpResponse {
+        status: 200,
+        headers: vec![],
+        body: "当前 IP：203.0.113.91  来自于：中国 广东 深圳  电信\n"
+            .as_bytes()
+            .to_vec(),
+    })]);
+    let (ip1, _) = detect_ip_via_urls(
+        &http_ipip,
+        &["https://myip4.ipip.net".to_string()],
+        RecordType::A,
+        5,
+    )
+    .unwrap();
+    assert_eq!(ip1, "203.0.113.91".parse::<IpAddr>().unwrap());
+
+    // 2. ddns.oray.com/checkip HTML response
+    let http_oray = MockUrlHttp::new(vec![Ok(HttpResponse {
+        status: 200,
+        headers: vec![],
+        body: b"<html><head><title>Current IP Check</title></head><body>Current IP Address: 203.0.113.92</body></html>".to_vec(),
+    })]);
+    let (ip2, _) = detect_ip_via_urls(
+        &http_oray,
+        &["https://ddns.oray.com/checkip".to_string()],
+        RecordType::A,
+        5,
+    )
+    .unwrap();
+    assert_eq!(ip2, "203.0.113.92".parse::<IpAddr>().unwrap());
+
+    // 3. Embedded CGNAT IP only must still be rejected
+    let http_cgnat = MockUrlHttp::new(vec![Ok(HttpResponse {
+        status: 200,
+        headers: vec![],
+        body: b"Current IP Address: 100.64.12.34".to_vec(),
+    })]);
+    let err = detect_ip_via_urls(
+        &http_cgnat,
+        &["https://ddns.oray.com/checkip".to_string()],
+        RecordType::A,
+        5,
+    )
+    .unwrap_err();
+    assert!(err.message.contains("non-public IPv4 100.64.12.34"));
+
+    // 4. IPv6 embedded in text with leading colon prefix and HTML tag
+    let http_v6 = MockUrlHttp::new(vec![Ok(HttpResponse {
+        status: 200,
+        headers: vec![],
+        body: b"<html><body>IPv6:240e:3b0:1234::5678</body></html>".to_vec(),
+    })]);
+    let (ip6, _) = detect_ip_via_urls(
+        &http_v6,
+        &["https://speed.neu6.edu.cn/getIP.php".to_string()],
+        RecordType::AAAA,
+        5,
+    )
+    .unwrap();
+    assert_eq!(ip6, "240e:3b0:1234::5678".parse::<IpAddr>().unwrap());
+}

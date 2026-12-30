@@ -34,9 +34,9 @@ rddnsd [--config <path>] [--socket <path>] [--timezone <tz>] [--log-level <level
 | `max_backoff` | u64 | 否 | `3600` | 临时故障指数退避上限（秒），必须 `>= 30` |
 | `ca_file` | string | 否 | `""` | 主链路可选自定义 PEM CA 文件路径；为空时使用内置 `webpki-roots`；非空时校验文件必须存在 |
 | `dns_servers` | string[] | 否 | `[]` | 上游 UDP DNS 服务器（如 `["1.1.1.1:53", "223.5.5.5"]`）；为空时读取 `/etc/resolv.conf`，并在末尾自动追加内置公共 DNS 兜底与 `Last-Good-First` 记忆 |
-| `ip4_urls` | string[] | 否 | `["https://4.ipw.cn", "https://api4.ipify.org", "https://ipv4.icanhazip.com"]` | IPv4 URL 探测源列表（须 `http://` 或 `https://` 开头），支持 `Last-Good-First` 轮转 |
+| `ip4_urls` | string[] | 否 | `["https://4.ipw.cn", "https://myip4.ipip.net", "https://ddns.oray.com/checkip", "https://ip.3322.net"]` | IPv4 URL 探测源列表（须 `http://` 或 `https://` 开头），默认采用国内直连源并支持从带前后文/HTML 文本中提取公网 IP，支持 `Last-Good-First` 轮转 |
 | `ip4_force_v4` | bool | 否 | `true` | 请求 `ip4_urls` 时强制使用 IPv4-only 拨号，避免双栈探测站返回 IPv6 |
-| `ip6_urls` | string[] | 否 | `["https://6.ipw.cn", "https://api6.ipify.org", "https://ipv6.icanhazip.com"]` | IPv6 URL 探测源列表（须 `http://` 或 `https://` 开头），支持 `Last-Good-First` 轮转 |
+| `ip6_urls` | string[] | 否 | `["https://6.ipw.cn", "https://speed.neu6.edu.cn/getIP.php"]` | IPv6 URL 探测源列表（须 `http://` 或 `https://` 开头），默认采用国内直连源并支持文本提取与 `Last-Good-First` 轮转 |
 | `ip6_force_v6` | bool | 否 | `true` | 请求 `ip6_urls` 时强制使用 IPv6-only 拨号 |
 
 ---
