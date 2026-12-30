@@ -133,6 +133,21 @@ fn webhook_payload_builders_for_bark_telegram_and_custom() {
         tg_tpl_json["text"],
         "[cloudflare] home.example.com -> 203.0.113.10"
     );
+
+    // Telegram with custom proxy base prefix + bot_token -> auto appends /bot<token>/sendMessage
+    let tg_proxy_cfg = WebhookConfig {
+        enabled: true,
+        kind: "telegram".to_string(),
+        url: "https://tg-proxy.example.com/https://api.telegram.org/".to_string(),
+        bot_token: "123456:ABCDEF_token".to_string(),
+        chat_id: "987654321".to_string(),
+        ..WebhookConfig::default()
+    };
+    let tg_proxy_req = build_webhook_request(&tg_proxy_cfg, &ev).unwrap();
+    assert_eq!(
+        tg_proxy_req.url,
+        "https://tg-proxy.example.com/https://api.telegram.org/bot123456:ABCDEF_token/sendMessage"
+    );
 }
 
 #[allow(deprecated)]

@@ -49,7 +49,7 @@ rddnsd [--config <path>] [--socket <path>] [--timezone <tz>] [--log-level <level
 | :--- | :--- | :--- | :--- | :--- |
 | `enabled` | bool | 否 | `false` | 是否启用状态跃迁通知 |
 | `type` | string | 否 | `"custom"` | 渠道类型：`custom` / `bark` / `telegram` |
-| `url` | string | 条件必填 | `""` | `custom` 与 `bark` 必填；`telegram` 可选（留空则自动拼接官方 API，填写可用于反代如 `https://proxy.example.com/https://api.telegram.org/bot<token>/sendMessage`）；非空须 `http://` 或 `https://` 开头 |
+| `url` | string | 条件必填 | `""` | `custom` 与 `bark` 必填；`telegram` 可选（留空自动拼接官方 API；填反代基础前缀如 `https://tg.example.com` 或 `https://proxy.example.com/https://api.telegram.org` 且配了 `bot_token` 时自动补全 `/bot<token>/sendMessage`；填完整地址则原样使用）；非空须 `http://` 或 `https://` 开头 |
 | `method` | string | 否 | `"POST"` | 仅 `custom` 生效：`GET` / `POST` / `PUT` / `DELETE` |
 | `timeout` | u64 | 否 | `10` | 单次通知请求超时（秒） |
 | `ca_file` | string | 否 | `""` | 仅作用于 Webhook 的自签 CA PEM 文件路径；非空时校验文件存在 |

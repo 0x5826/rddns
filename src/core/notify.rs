@@ -236,6 +236,31 @@ fn is_json_content_type(headers: &[(String, String)]) -> bool {
         .unwrap_or(true)
 }
 
+fn resolve_telegram_url(raw_url: &str, raw_token: &str) -> Result<String, String> {
+    let url = raw_url.trim();
+    let token = raw_token.trim();
+
+    if url.is_empty() {
+        if token.is_empty() {
+            return Err("telegram webhook requires url or bot_token".to_string());
+        }
+        return Ok(format!("https://api.telegram.org/bot{}/sendMessage", token));
+    }
+
+    let lower = url.to_ascii_lowercase();
+    if lower.contains("/sendmessage") || lower.contains("/bot") {
+        return Ok(url.to_string());
+    }
+
+    if token.is_empty() {
+        // Treat as custom endpoint (e.g. local mock server or custom relay without bot_token).
+        return Ok(url.to_string());
+    }
+
+    let base = url.trim_end_matches('/');
+    Ok(format!("{}/bot{}/sendMessage", base, token))
+}
+
 /// Builds an HTTP request for Bark, Telegram, or Custom webhook delivery (UTC default).
 pub fn build_webhook_request(cfg: &WebhookConfig, ev: &NotifyEvent) -> Result<HttpRequest, String> {
     build_webhook_request_with_tz(cfg, ev, "UTC")
@@ -282,16 +307,7 @@ pub fn build_webhook_request_with_tz(
             if cfg.chat_id.trim().is_empty() {
                 return Err("telegram webhook requires chat_id".to_string());
             }
-            let url = if !cfg.url.trim().is_empty() {
-                cfg.url.clone()
-            } else if !cfg.bot_token.trim().is_empty() {
-                format!(
-                    "https://api.telegram.org/bot{}/sendMessage",
-                    cfg.bot_token.trim()
-                )
-            } else {
-                return Err("telegram webhook requires url or bot_token".to_string());
-            };
+            let url = resolve_telegram_url(&cfg.url, &cfg.bot_token)?;
             let ev_tpl = cfg.event_templates.get(ev.event.as_str());
             let has_custom_title = ev_tpl.map(|t| !t.title.is_empty()).unwrap_or(false)
                 || !cfg.title_template.is_empty();
