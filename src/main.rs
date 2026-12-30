@@ -74,6 +74,7 @@ enum CliCommand {
         config_path: String,
         socket_path: String,
         timezone_override: Option<String>,
+        log_level_override: Option<String>,
     },
     Ctl {
         socket_path: String,
@@ -86,6 +87,7 @@ fn parse_args() -> Result<CliCommand, String> {
     let mut config_path = String::from("/var/run/rddns/config.json");
     let mut socket_path = String::from("/var/run/rddns/control.sock");
     let mut timezone_override: Option<String> = None;
+    let mut log_level_override: Option<String> = None;
 
     let mut args = env::args().skip(1).peekable();
     if args.peek().map(String::as_str) == Some("ctl") {
@@ -142,6 +144,21 @@ fn parse_args() -> Result<CliCommand, String> {
                 parse_timezone_offset(&tz)?;
                 timezone_override = Some(tz);
             }
+            "--log-level" | "-l" => {
+                let lvl = args.next().ok_or_else(|| {
+                    "--log-level requires a value (error, warn, info, debug)".to_string()
+                })?;
+                if !matches!(
+                    lvl.trim().to_ascii_lowercase().as_str(),
+                    "error" | "warn" | "warning" | "info" | "debug"
+                ) {
+                    return Err(format!(
+                        "invalid --log-level '{}' (expected error, warn, info, debug)",
+                        lvl
+                    ));
+                }
+                log_level_override = Some(lvl);
+            }
             "--version" | "-V" => {
                 println!("rddnsd {}", env!("CARGO_PKG_VERSION"));
                 process::exit(0);
@@ -149,11 +166,12 @@ fn parse_args() -> Result<CliCommand, String> {
             "--help" | "-h" => {
                 println!(
                     "Usage:\n  \
-                     rddnsd [--config <path>] [--socket <path>] [--timezone <tz>]\n  \
+                     rddnsd [--config <path>] [--socket <path>] [--timezone <tz>] [--log-level <level>]\n  \
                      rddnsd ctl [--socket <path>] <method> [<params_json>]\n\
                      Default config: /var/run/rddns/config.json\n\
                      Default socket: /var/run/rddns/control.sock\n\
-                     Timezone examples: UTC, Asia/Shanghai, +08:00, UTC+8"
+                     Timezone examples: UTC, Asia/Shanghai, +08:00, UTC+8\n\
+                     Log levels: error, warn, info, debug"
                 );
                 process::exit(0);
             }
@@ -167,6 +185,7 @@ fn parse_args() -> Result<CliCommand, String> {
         config_path,
         socket_path,
         timezone_override,
+        log_level_override,
     })
 }
 
@@ -226,7 +245,7 @@ fn build_notifier(cfg: &Config, logger: Arc<Logger>) -> Result<Arc<dyn Notifier>
 }
 
 fn main() {
-    let (config_path, socket_path, timezone_override) = match parse_args() {
+    let (config_path, socket_path, timezone_override, log_level_override) = match parse_args() {
         Ok(CliCommand::Ctl {
             socket_path,
             method,
@@ -243,7 +262,13 @@ fn main() {
             config_path,
             socket_path,
             timezone_override,
-        }) => (config_path, socket_path, timezone_override),
+            log_level_override,
+        }) => (
+            config_path,
+            socket_path,
+            timezone_override,
+            log_level_override,
+        ),
         Err(e) => {
             eprintln!("[rddns][ERROR] {}", e);
             process::exit(2);
@@ -259,6 +284,9 @@ fn main() {
     };
     if let Some(ref tz) = timezone_override {
         config.global.timezone = tz.clone();
+    }
+    if let Some(ref lvl) = log_level_override {
+        config.global.log_level = lvl.clone();
     }
 
     let redactor = Arc::new(Redactor::new(config.collect_secrets()));
@@ -354,6 +382,7 @@ fn main() {
             && let Err(e) = reload_config(
                 &config_path,
                 timezone_override.as_deref(),
+                log_level_override.as_deref(),
                 &mut engine,
                 &logger,
             )
@@ -366,6 +395,7 @@ fn main() {
                 env,
                 &config_path,
                 timezone_override.as_deref(),
+                log_level_override.as_deref(),
                 &mut engine,
                 clock.as_ref(),
                 &redactor,
@@ -407,6 +437,7 @@ fn main() {
 fn reload_config(
     config_path: &str,
     timezone_override: Option<&str>,
+    log_level_override: Option<&str>,
     engine: &mut Engine,
     logger: &Arc<Logger>,
 ) -> Result<Vec<String>, String> {
@@ -414,6 +445,9 @@ fn reload_config(
     let mut new_cfg = Config::load_from_path(config_path)?;
     if let Some(tz) = timezone_override {
         new_cfg.global.timezone = tz.to_string();
+    }
+    if let Some(lvl) = log_level_override {
+        new_cfg.global.log_level = lvl.to_string();
     }
     let main_ca = if new_cfg.global.ca_file.trim().is_empty() {
         None
@@ -443,6 +477,7 @@ fn handle_control(
     env: ControlEnvelope,
     config_path: &str,
     timezone_override: Option<&str>,
+    log_level_override: Option<&str>,
     engine: &mut Engine,
     clock: &dyn Clock,
     redactor: &Redactor,
@@ -608,10 +643,18 @@ fn handle_control(
                 }
             }
         }
-        "reload_config" => match reload_config(config_path, timezone_override, engine, logger) {
-            Ok(queued) => ok_json(json!({ "queued": queued })),
-            Err(e) => safe_err(&e),
-        },
+        "reload_config" => {
+            match reload_config(
+                config_path,
+                timezone_override,
+                log_level_override,
+                engine,
+                logger,
+            ) {
+                Ok(queued) => ok_json(json!({ "queued": queued })),
+                Err(e) => safe_err(&e),
+            }
+        }
         other => safe_err(&format!("unknown method: {}", other)),
     };
 

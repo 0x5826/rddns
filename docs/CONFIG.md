@@ -7,7 +7,7 @@
 ## 1. 命令行参数与优先级
 
 ```bash
-rddnsd [--config <path>] [--socket <path>] [--timezone <tz>]
+rddnsd [--config <path>] [--socket <path>] [--timezone <tz>] [--log-level <level>]
 ```
 
 | 参数 | 短参数 | 默认值 | 说明 |
@@ -15,6 +15,9 @@ rddnsd [--config <path>] [--socket <path>] [--timezone <tz>]
 | `--config` | `-c` | `/var/run/rddns/config.json` | 配置文件路径 |
 | `--socket` | `-s` | `/var/run/rddns/control.sock` | 控制面 Unix Domain Socket 路径（自动 `chmod 0600`） |
 | `--timezone` | `-z` | （读取 `global.timezone`） | 显式覆盖通知时间显示时区，优先级高于配置文件，热重载时保持生效 |
+| `--log-level` | `-l` | （读取 `global.log_level`） | 显式覆盖日志级别（`error`/`warn`/`info`/`debug`），优先级高于配置文件，热重载时保持生效 |
+
+> **OpenWrt `procd` / `logread` 分级适配**：`INFO` 与 `DEBUG` 日志输出至 `stdout`（立即 flush，由 `procd` 归入 `daemon.info`），`WARN` 与 `ERROR` 输出至 `stderr`（由 `procd` 归入 `daemon.err`），避免常规运行日志在系统日志中被误标为错误级别。
 
 ---
 

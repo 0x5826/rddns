@@ -1,3 +1,4 @@
+use std::io::Write;
 use std::sync::RwLock;
 
 pub const REDACTED: &str = "***REDACTED***";
@@ -191,7 +192,15 @@ impl Logger {
         let current = self.level.read().map(|g| *g).unwrap_or(LogLevel::Info);
         if level <= current {
             let safe = self.redactor.redact(msg);
-            eprintln!("[rddns][{}] {}", level.as_str(), safe);
+            match level {
+                LogLevel::Error | LogLevel::Warn => {
+                    eprintln!("[rddns][{}] {}", level.as_str(), safe);
+                }
+                LogLevel::Info | LogLevel::Debug => {
+                    println!("[rddns][{}] {}", level.as_str(), safe);
+                    let _ = std::io::stdout().flush();
+                }
+            }
         }
     }
 
