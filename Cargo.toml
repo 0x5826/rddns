@@ -2,6 +2,7 @@
 name = "rddns"
 version = "1.0.0"
 edition = "2024"
+license-file = "LICENSE"
 description = "Lightweight static Rust DDNS daemon with RTNETLINK event-driven sync"
 
 [[bin]]
