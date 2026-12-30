@@ -283,6 +283,38 @@ impl Config {
         if self.global.max_backoff < 30 {
             return Err("global.max_backoff must be >= 30".to_string());
         }
+        if !self.global.ca_file.trim().is_empty()
+            && !Path::new(self.global.ca_file.trim()).is_file()
+        {
+            return Err(format!(
+                "global.ca_file does not exist or is not a file: '{}'",
+                self.global.ca_file
+            ));
+        }
+        for srv in &self.global.dns_servers {
+            let s = srv.trim();
+            if s.parse::<std::net::SocketAddr>().is_err() && s.parse::<std::net::IpAddr>().is_err()
+            {
+                return Err(format!(
+                    "global.dns_servers contains invalid address '{}' (expected IP or IP:port)",
+                    srv
+                ));
+            }
+        }
+        for (field, urls) in [
+            ("global.ip4_urls", &self.global.ip4_urls),
+            ("global.ip6_urls", &self.global.ip6_urls),
+        ] {
+            for u in urls {
+                if !u.starts_with("https://") && !u.starts_with("http://") {
+                    return Err(format!(
+                        "{} contains invalid url '{}' (must start with https:// or http://)",
+                        field, u
+                    ));
+                }
+            }
+        }
+
         let mut seen = HashSet::new();
         for rec in &self.records {
             if rec.id.trim().is_empty() {
@@ -291,14 +323,36 @@ impl Config {
             if !seen.insert(rec.id.as_str()) {
                 return Err(format!("duplicate record.id: {}", rec.id));
             }
+            if !rec.enabled {
+                continue;
+            }
+            self.validate_enabled_record(rec)?;
         }
+
         if self.global.webhook.enabled {
             let kind = self.global.webhook.kind.to_ascii_lowercase();
+            if !self.global.webhook.ca_file.trim().is_empty()
+                && !Path::new(self.global.webhook.ca_file.trim()).is_file()
+            {
+                return Err(format!(
+                    "global.webhook.ca_file does not exist or is not a file: '{}'",
+                    self.global.webhook.ca_file
+                ));
+            }
+            if !self.global.webhook.url.trim().is_empty()
+                && !self.global.webhook.url.starts_with("https://")
+                && !self.global.webhook.url.starts_with("http://")
+            {
+                return Err(format!(
+                    "global.webhook.url must start with https:// or http:// (got '{}')",
+                    self.global.webhook.url
+                ));
+            }
             match kind.as_str() {
                 "custom" | "bark" => {
                     if self.global.webhook.url.trim().is_empty() {
                         return Err(format!(
-                            "global.webhook.url is required when webhook type is {}",
+                            "global.webhook.url is required when webhook type is '{}'",
                             kind
                         ));
                     }
@@ -319,7 +373,81 @@ impl Config {
                     }
                 }
                 other => {
-                    return Err(format!("unsupported webhook type: {}", other));
+                    return Err(format!(
+                        "unsupported webhook type '{}' (supported: custom, bark, telegram)",
+                        other
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn validate_enabled_record(&self, rec: &RecordConfig) -> Result<(), String> {
+        let id = &rec.id;
+        if rec.domain.trim().is_empty() {
+            return Err(format!("record '{}': domain is required", id));
+        }
+        if rec.ttl == 0 {
+            return Err(format!("record '{}': ttl must be > 0", id));
+        }
+        let provider = crate::providers::get_provider(&rec.provider).ok_or_else(|| {
+            format!(
+                "record '{}': unsupported provider '{}' (supported: cloudflare, aliyun, tencent)",
+                id, rec.provider
+            )
+        })?;
+        provider
+            .validate(rec)
+            .map_err(|e| format!("record '{}': {}", id, e))?;
+
+        let probe_urls = match rec.record_type {
+            RecordType::A => ("global.ip4_urls", &self.global.ip4_urls),
+            RecordType::AAAA => ("global.ip6_urls", &self.global.ip6_urls),
+        };
+
+        match rec.ip_source {
+            IpSource::Interface => {
+                if rec.device.trim().is_empty() && !rec.fallback_to_url {
+                    return Err(format!(
+                        "record '{}': device is required when ip_source is 'interface' (or set fallback_to_url=true)",
+                        id
+                    ));
+                }
+                if rec.fallback_to_url && probe_urls.1.is_empty() {
+                    return Err(format!(
+                        "record '{}': fallback_to_url is enabled but {} is empty",
+                        id, probe_urls.0
+                    ));
+                }
+            }
+            IpSource::Url => {
+                if probe_urls.1.is_empty() {
+                    return Err(format!(
+                        "record '{}': ip_source is 'url' but {} is empty",
+                        id, probe_urls.0
+                    ));
+                }
+            }
+            IpSource::Cmd => {
+                if rec.ip_cmd.trim().is_empty() {
+                    return Err(format!(
+                        "record '{}': ip_cmd is required when ip_source is 'cmd'",
+                        id
+                    ));
+                }
+            }
+        }
+
+        let match_rule = rec.ipv6_match.trim();
+        if let Some(idx_str) = match_rule.strip_prefix('@') {
+            match idx_str.parse::<usize>() {
+                Ok(n) if n >= 1 => {}
+                _ => {
+                    return Err(format!(
+                        "record '{}': invalid ipv6_match '{}' (expected positive integer like @1, @2)",
+                        id, rec.ipv6_match
+                    ));
                 }
             }
         }

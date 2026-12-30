@@ -547,3 +547,72 @@ fn config_example_json_parses_and_validates() {
     assert_eq!(cfg.global.timezone, "Asia/Shanghai");
     assert_eq!(cfg.records.len(), 4);
 }
+
+#[test]
+fn config_validation_rejects_missing_required_fields_with_clear_errors() {
+    let err = Config::from_json_str(
+        r#"{
+            "records": [{
+                "id": "cf_missing_tok",
+                "enabled": true,
+                "provider": "cloudflare",
+                "domain": "home.example.com",
+                "record_type": "A",
+                "ip_source": "url"
+            }]
+        }"#,
+    )
+    .unwrap_err();
+    assert!(err.contains("cf_missing_tok"));
+    assert!(err.contains("token"));
+
+    let err2 = Config::from_json_str(
+        r#"{
+            "records": [{
+                "id": "iface_missing_dev",
+                "enabled": true,
+                "provider": "cloudflare",
+                "domain": "home.example.com",
+                "record_type": "A",
+                "ip_source": "interface",
+                "credentials": {"token": "tok_123"}
+            }]
+        }"#,
+    )
+    .unwrap_err();
+    assert!(err2.contains("iface_missing_dev"));
+    assert!(err2.contains("device"));
+
+    let err3 = Config::from_json_str(
+        r#"{
+            "records": [{
+                "id": "cmd_missing",
+                "enabled": true,
+                "provider": "cloudflare",
+                "domain": "home.example.com",
+                "record_type": "A",
+                "ip_source": "cmd",
+                "credentials": {"token": "tok_123"}
+            }]
+        }"#,
+    )
+    .unwrap_err();
+    assert!(err3.contains("cmd_missing"));
+    assert!(err3.contains("ip_cmd"));
+
+    assert!(
+        Config::from_json_str(
+            r#"{
+                "records": [{
+                    "id": "draft_rec",
+                    "enabled": false,
+                    "provider": "cloudflare",
+                    "domain": "",
+                    "record_type": "A",
+                    "ip_source": "interface"
+                }]
+            }"#,
+        )
+        .is_ok()
+    );
+}
