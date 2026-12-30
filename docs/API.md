@@ -35,19 +35,20 @@ rddnsd ctl [--socket /var/run/rddns/control.sock] <method> [<params_json>]
 示例：
 ```bash
 # 健康检查
-rddnsd ctl health
+rddnsd ctl get_health
 
 # 查询内置 DNS 服务商元数据（用于动态表单渲染）
-rddnsd ctl list_providers
+rddnsd ctl list_dns_providers
 
 # 查询通知渠道、事件与模板变量元数据
-rddnsd ctl list_webhooks
+rddnsd ctl list_notify_channels
 
-# 查询单条记录状态
+# 查询全量状态 / 单条记录状态
+rddnsd ctl get_status
 rddnsd ctl get_record '{"record":"home_v4"}'
 
 # 执行只读 Dry-Run 诊断
-rddnsd ctl test '{"record":"home_v4"}'
+rddnsd ctl diagnose_record '{"record":"home_v4"}'
 ```
 
 ---
@@ -78,11 +79,11 @@ rddnsd ctl test '{"record":"home_v4"}'
 
 ## 3. 控制面 RPC 接口全集
 
-### 3.1 `health` — 轻量健康检查
+### 3.1 `get_health` — 轻量健康检查
 
 用于 Web 控制台顶栏状态灯、探活监控与摘要统计。
 
-- **请求**：`{"method": "health", "params": {}}`
+- **请求**：`{"method": "get_health", "params": {}}`
 - **响应 `data`**：
   ```json
   {
@@ -105,15 +106,15 @@ rddnsd ctl test '{"record":"home_v4"}'
 
 ---
 
-### 3.2 `list_providers` — 查询内置 DNS 服务商元数据
+### 3.2 `list_dns_providers` — 查询内置 DNS 服务商元数据
 
 特指 DNS 服务商列表，供外部前端动态生成 DNS 记录与凭据表单，避免硬编码。
 
-- **请求**：`{"method": "list_providers", "params": {}}`
+- **请求**：`{"method": "list_dns_providers", "params": {}}`
 - **响应 `data`**：
   ```json
   {
-    "providers": [
+    "dns_providers": [
       {
         "id": "cloudflare",
         "required_credentials": ["token"],
@@ -138,15 +139,15 @@ rddnsd ctl test '{"record":"home_v4"}'
 
 ---
 
-### 3.3 `list_webhooks` — 查询通知渠道与模板变量元数据
+### 3.3 `list_notify_channels` — 查询通知渠道与模板变量元数据
 
-与 `list_providers` 并列，专门返回通知渠道（`types`）、触发事件（`events`）与可用模板占位符（`variables`），供外部控制台渲染通知配置与模板编辑器。
+与 `list_dns_providers` 并列，专门返回通知渠道（`channels`）、触发事件（`events`）与可用模板占位符（`template_variables`），供外部控制台渲染通知配置与模板编辑器。
 
-- **请求**：`{"method": "list_webhooks", "params": {}}`
+- **请求**：`{"method": "list_notify_channels", "params": {}}`
 - **响应 `data`**：
   ```json
   {
-    "types": [
+    "channels": [
       {
         "id": "custom",
         "required_fields": ["url"],
@@ -164,7 +165,7 @@ rddnsd ctl test '{"record":"home_v4"}'
       }
     ],
     "events": ["ip_updated", "backoff_reached", "halted", "recovered"],
-    "variables": [
+    "template_variables": [
       "event",
       "domain",
       "record_id",
@@ -183,11 +184,11 @@ rddnsd ctl test '{"record":"home_v4"}'
 
 ---
 
-### 3.4 `status` — 全量运行状态快照
+### 3.4 `get_status` — 全量运行状态快照
 
 返回进程概览与所有记录的当前状态、检测到的 IP、DNS 解析 IP、退避时间及最近错误。
 
-- **请求**：`{"method": "status", "params": {}}`
+- **请求**：`{"method": "get_status", "params": {}}`
 - **响应 `data`**：
   ```json
   {
@@ -222,23 +223,23 @@ rddnsd ctl test '{"record":"home_v4"}'
 | `updating` | 同步中 | 正在调用云服务商 API 写入记录 |
 | `ok` | 正常 | 本机公网 IP 与目标 DNS 记录一致 |
 | `backoff` | 退避重试中 | 临时错误触发指数退避（30s 起步，±10% 抖动，上限 `max_backoff`） |
-| `halted` | 致命错误熔断 | 鉴权失败（401/403）、域名不存在或配置错误；已停止自动请求，需人工修复后通过 `reload` / `clear_error` / `force_update` 解除 |
+| `halted` | 致命错误熔断 | 鉴权失败（401/403）、域名不存在或配置错误；已停止自动请求，需人工修复后通过 `reload_config` / `clear_record_error` / `sync_record` 解除 |
 
 ---
 
 ### 3.5 `get_record` — 查询单条记录状态
 
 - **请求**：`{"method": "get_record", "params": {"record": "home_v4"}}`
-- **响应 `data`**：单条 `RecordStatusSnapshot` 对象（字段同 `status.records.<id>`）。
+- **响应 `data`**：单条 `RecordStatusSnapshot` 对象（字段同 `get_status.records.<id>`）。
 - **错误**：当 `record` 缺失或不存在时返回 `ok: false`。
 
 ---
 
-### 3.6 `test` — 分步 Dry-Run 诊断（只查不写）
+### 3.6 `diagnose_record` — 分步 Dry-Run 诊断（只查不写）
 
 依次执行本机 IP 探测、UDP DNS 解析、服务商鉴权与记录查询（**不执行任何写操作**），返回每步结果与毫秒耗时。
 
-- **请求**：`{"method": "test", "params": {"record": "home_v4"}}`
+- **请求**：`{"method": "diagnose_record", "params": {"record": "home_v4"}}`
 - **响应 `data`**：
   ```json
   {
@@ -269,12 +270,12 @@ rddnsd ctl test '{"record":"home_v4"}'
 
 ---
 
-### 3.7 `force_update` — 立即触发同步
+### 3.7 `sync_record` — 立即触发同步
 
 跳过防抖与退避等待，立即将目标记录加入下一次调度周期（若原处于 `halted` 会同时解除熔断）。
 
-- **请求（单条）**：`{"method": "force_update", "params": {"record": "home_v4"}}`
-- **请求（全部启用记录）**：`{"method": "force_update", "params": {}}`
+- **请求（单条）**：`{"method": "sync_record", "params": {"record": "home_v4"}}`
+- **请求（全部启用记录）**：`{"method": "sync_record", "params": {}}`
 - **响应 `data`**：
   ```json
   {
@@ -284,12 +285,12 @@ rddnsd ctl test '{"record":"home_v4"}'
 
 ---
 
-### 3.8 `clear_error` — 清除错误与熔断状态
+### 3.8 `clear_record_error` — 清除错误与熔断状态
 
 将目标记录的 `state` 重置为 `idle`，清零 `consecutive_failures`、`next_retry_ts`、`last_error`，并立即安排重新检查。
 
-- **请求（单条）**：`{"method": "clear_error", "params": {"record": "home_v4"}}`
-- **请求（全部异常记录）**：`{"method": "clear_error", "params": {}}`
+- **请求（单条）**：`{"method": "clear_record_error", "params": {"record": "home_v4"}}`
+- **请求（全部异常记录）**：`{"method": "clear_record_error", "params": {}}`
 - **响应 `data`**：
   ```json
   {
@@ -299,11 +300,11 @@ rddnsd ctl test '{"record":"home_v4"}'
 
 ---
 
-### 3.9 `reload` — 原子热重载配置
+### 3.9 `reload_config` — 原子热重载配置
 
 重新读取 `--config` 指定的 JSON 文件。整个流程严格原子化：先完成配置校验、主链路严格 TLS 客户端、UDP DNS 解析器与 Webhook 客户端的完整构建，**全部成功后一次性提交切换**；任意步骤失败均返回 `ok: false` 并完整保留旧配置与旧运行态。
 
-- **请求**：`{"method": "reload", "params": {}}`
+- **请求**：`{"method": "reload_config", "params": {}}`
 - **响应 `data`**：
   ```json
   {
@@ -317,7 +318,7 @@ rddnsd ctl test '{"record":"home_v4"}'
 
 | 信号 | 行为 |
 | :--- | :--- |
-| `SIGHUP` | 唤醒主循环并执行与 `reload` 等价的原子热重载 |
+| `SIGHUP` | 唤醒主循环并执行与 `reload_config` 等价的原子热重载 |
 | `SIGTERM` / `SIGINT` | 优雅停止主循环，自动删除 `control.sock` 后退出 |
 
 ---
@@ -411,7 +412,7 @@ rddnsd ctl test '{"record":"home_v4"}'
 2. `webhook.title_template` / `webhook.body_template`（全局通用模板）
 3. 内置默认摘要文案
 
-支持的占位符变量（也可通过 `list_webhooks` 动态获取）：
+支持的占位符变量（也可通过 `list_notify_channels` 动态获取）：
 `{{event}}`、`{{domain}}`、`{{record_id}}`、`{{provider}}`、`{{record_type}}`、`{{state}}`、`{{old_ip}}`、`{{new_ip}}`、`{{consecutive_failures}}`、`{{error}}`、`{{timestamp}}`、`{{time_utc}}`。
 
 - `bark` 与 `telegram` 渲染纯文本后由 `serde_json` 统一序列化，天然免疫引号/换行转义问题；

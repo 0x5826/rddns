@@ -97,7 +97,7 @@ fn parse_args() -> Result<CliCommand, String> {
                 "--help" | "-h" => {
                     println!(
                         "Usage: rddnsd ctl [--socket <path>] <method> [<params_json>]\n\
-                         Methods: health, list_providers, list_webhooks, status, get_record, force_update, test, reload, clear_error"
+                         Methods: get_health, get_status, get_record, reload_config, sync_record, diagnose_record, clear_record_error, list_dns_providers, list_notify_channels"
                     );
                     process::exit(0);
                 }
@@ -413,7 +413,7 @@ fn handle_control(
     let safe_err = |msg: &str| error_json(&redactor.redact(msg));
 
     let reply = match env.request.method.as_str() {
-        "health" => {
+        "get_health" => {
             let st = engine.status();
             let total = st.records.len();
             let ok_count = st
@@ -446,8 +446,8 @@ fn handle_control(
                 "halted_count": halted_count,
             }))
         }
-        "list_providers" => ok_json(json!({
-            "providers": [
+        "list_dns_providers" => ok_json(json!({
+            "dns_providers": [
                 {
                     "id": "cloudflare",
                     "required_credentials": ["token"],
@@ -468,8 +468,8 @@ fn handle_control(
                 }
             ]
         })),
-        "list_webhooks" => ok_json(json!({
-            "types": [
+        "list_notify_channels" => ok_json(json!({
+            "channels": [
                 {
                     "id": "custom",
                     "required_fields": ["url"],
@@ -487,9 +487,9 @@ fn handle_control(
                 }
             ],
             "events": ["ip_updated", "backoff_reached", "halted", "recovered"],
-            "variables": WEBHOOK_VARIABLES
+            "template_variables": WEBHOOK_VARIABLES
         })),
-        "status" => match serde_json::to_value(engine.status()) {
+        "get_status" => match serde_json::to_value(engine.status()) {
             Ok(v) => ok_json(v),
             Err(e) => safe_err(&e.to_string()),
         },
@@ -503,15 +503,15 @@ fn handle_control(
             },
             _ => safe_err("params.record is required for get_record"),
         },
-        "force_update" => match engine.force_update(record_param) {
+        "sync_record" => match engine.force_update(record_param) {
             Ok(queued) => ok_json(json!({ "queued": queued })),
             Err(e) => safe_err(&e),
         },
-        "clear_error" => match engine.clear_error(record_param) {
+        "clear_record_error" => match engine.clear_error(record_param) {
             Ok(cleared) => ok_json(json!({ "cleared": cleared })),
             Err(e) => safe_err(&e),
         },
-        "test" => match record_param {
+        "diagnose_record" => match record_param {
             Some(id) if !id.is_empty() => match engine.dry_run_test(id) {
                 Ok(report) => match serde_json::to_value(report) {
                     Ok(v) => ok_json(v),
@@ -519,9 +519,9 @@ fn handle_control(
                 },
                 Err(e) => safe_err(&e),
             },
-            _ => safe_err("params.record is required for test"),
+            _ => safe_err("params.record is required for diagnose_record"),
         },
-        "reload" => match reload_config(config_path, engine, logger) {
+        "reload_config" => match reload_config(config_path, engine, logger) {
             Ok(queued) => ok_json(json!({ "queued": queued })),
             Err(e) => safe_err(&e),
         },

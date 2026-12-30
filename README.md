@@ -27,7 +27,7 @@ flowchart LR
     end
 
     subgraph Core["rddnsd 纯静态守护进程 (同步 + 内核 poll)"]
-        SOCK["控制面 Unix Socket (0600)<br/>health / status / test / reload"]
+        SOCK["控制面 Unix Socket (0600)<br/>get_health / get_status / diagnose_record / reload_config"]
         NL["RTNETLINK 监听器<br/>网卡地址变更 + wake pipe"]
         ENG["单记录独立状态机<br/>防抖 / 短路 / 指数退避 / 熔断"]
         IP["IP 探测引擎<br/>网卡直读 -> A/B/C URL 兜底"]
@@ -53,11 +53,12 @@ flowchart LR
 rddnsd --config /var/run/rddns/config.json --socket /var/run/rddns/control.sock
 
 # 通过内置 CLI 调用控制面 API
-rddnsd ctl health
-rddnsd ctl list_providers
-rddnsd ctl status
-rddnsd ctl test '{"record":"home_v4"}'
-rddnsd ctl reload
+rddnsd ctl get_health
+rddnsd ctl list_dns_providers
+rddnsd ctl list_notify_channels
+rddnsd ctl get_status
+rddnsd ctl diagnose_record '{"record":"home_v4"}'
+rddnsd ctl reload_config
 ```
 
 完整控制面协议、配置字段与外部集成示例请参阅 [docs/API.md](./docs/API.md)。
