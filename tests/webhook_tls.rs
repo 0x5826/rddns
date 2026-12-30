@@ -1,7 +1,10 @@
 use rddns::adapters::http_ureq::UreqHttpClient;
 use rddns::config::WebhookConfig;
-use rddns::core::notify::{build_webhook_request, send_webhook_sync};
-use rddns::core::traits::{HttpClient, HttpMethod, HttpRequest, NotifyEvent, NotifyEventKind};
+use rddns::core::notify::{build_webhook_request, run_test_notify, send_webhook_sync};
+use rddns::core::redact::Redactor;
+use rddns::core::traits::{
+    HttpClient, HttpIpFamily, HttpMethod, HttpRequest, NotifyEvent, NotifyEventKind,
+};
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
 use rustls::{ServerConfig, ServerConnection, StreamOwned};
 use std::io::{Read, Write};
@@ -41,8 +44,9 @@ fn webhook_payload_builders_for_bark_telegram_and_custom() {
     assert_eq!(bark_req.url, "https://bark.local/mykey");
     let bark_json: serde_json::Value =
         serde_json::from_slice(bark_req.body.as_deref().unwrap()).unwrap();
+    assert_eq!(bark_json["title"], "RDDNS 更新成功");
     assert!(
-        bark_json["title"]
+        bark_json["body"]
             .as_str()
             .unwrap()
             .contains("home.example.com")
@@ -247,6 +251,7 @@ fn webhook_self_signed_tls_isolated_from_strict_main_client() {
         headers: vec![],
         body: None,
         timeout_sec: 5,
+        ip_family: HttpIpFamily::Any,
     };
     let main_err = main_strict.execute(&main_req).unwrap_err();
     assert!(
@@ -265,4 +270,37 @@ fn webhook_self_signed_tls_isolated_from_strict_main_client() {
     assert_eq!(received.len(), 2);
     assert!(received[0].contains("home.example.com"));
     assert!(received[1].contains("10001"));
+}
+
+#[test]
+fn test_notify_dry_run_previews_and_redacts_without_network() {
+    let secret_bot = "123456:SECRET_BOT_TOKEN_XYZ";
+    let cfg = WebhookConfig {
+        enabled: true,
+        kind: "telegram".to_string(),
+        bot_token: secret_bot.to_string(),
+        chat_id: "987654".to_string(),
+        body_template: "[{{event}}] {{domain}} -> {{new_ip}}".to_string(),
+        ..WebhookConfig::default()
+    };
+    let redactor = Redactor::new(vec![secret_bot.to_string()]);
+    let report = run_test_notify(
+        None,
+        &cfg,
+        NotifyEventKind::IpUpdated,
+        1_735_512_000,
+        true,
+        &redactor,
+    )
+    .unwrap();
+
+    assert!(report.dry_run);
+    assert!(!report.sent);
+    assert!(!report.url.contains(secret_bot));
+    assert!(report.url.contains("***REDACTED***"));
+    assert!(
+        report
+            .body
+            .contains("[ip_updated] test.example.com -> 203.0.113.2")
+    );
 }

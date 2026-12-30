@@ -23,6 +23,14 @@ impl HttpMethod {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum HttpIpFamily {
+    #[default]
+    Any,
+    V4Only,
+    V6Only,
+}
+
 #[derive(Debug, Clone)]
 pub struct HttpRequest {
     pub method: HttpMethod,
@@ -30,6 +38,7 @@ pub struct HttpRequest {
     pub headers: Vec<(String, String)>,
     pub body: Option<Vec<u8>>,
     pub timeout_sec: u64,
+    pub ip_family: HttpIpFamily,
 }
 
 #[derive(Debug, Clone)]

@@ -1,8 +1,13 @@
 use crate::config::{IpSource, RecordConfig, RecordType};
-use crate::core::traits::{HttpClient, HttpMethod, HttpRequest, InterfaceAddr, NetMonitor};
+use crate::core::traits::{
+    HttpClient, HttpIpFamily, HttpMethod, HttpRequest, InterfaceAddr, NetMonitor,
+};
 use std::fmt;
+use std::io::Read;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct IpDetectError {
@@ -91,6 +96,22 @@ pub fn select_ipv6_from_addrs(
     device: &str,
     prefer_eui64: bool,
 ) -> Result<Ipv6Addr, IpDetectError> {
+    select_ipv6_from_addrs_filtered(addrs, device, prefer_eui64, "")
+}
+
+/// Selects a valid global unicast IPv6 address from interface addresses.
+/// Supports optional `ipv6_match` rules inspired by ddns-go (zero regex dependency):
+/// - `@<n>` (1-based index): picks the n-th valid IPv6 address after sorting
+/// - `prefix:<str>` or `<str>:` : prefix match on canonical lowercase IPv6 string
+/// - `suffix:<str>` or `:<str>` : suffix match on canonical lowercase IPv6 string
+/// - pattern with `*` : simple wildcard match (e.g. `240e:*:100`)
+/// - plain substring : substring match
+pub fn select_ipv6_from_addrs_filtered(
+    addrs: &[InterfaceAddr],
+    device: &str,
+    prefer_eui64: bool,
+    ipv6_match: &str,
+) -> Result<Ipv6Addr, IpDetectError> {
     let mut candidates: Vec<&InterfaceAddr> = addrs
         .iter()
         .filter(|a| match a.ip {
@@ -126,10 +147,202 @@ pub fn select_ipv6_from_addrs(
             .then_with(|| b.preferred_lft.cmp(&a.preferred_lft))
     });
 
+    let rule = ipv6_match.trim().to_ascii_lowercase();
+    if !rule.is_empty() {
+        if let Some(idx_str) = rule.strip_prefix('@') {
+            let one_based = idx_str.parse::<usize>().map_err(|_| IpDetectError {
+                message: format!("invalid ipv6_match index '{}'", ipv6_match),
+                fatal: true,
+            })?;
+            if one_based == 0 || one_based > candidates.len() {
+                return Err(IpDetectError {
+                    message: format!(
+                        "ipv6_match '{}' out of range (interface {} has {} valid IPv6 addrs)",
+                        ipv6_match,
+                        device,
+                        candidates.len()
+                    ),
+                    fatal: false,
+                });
+            }
+            return match candidates[one_based - 1].ip {
+                IpAddr::V6(v6) => Ok(v6),
+                IpAddr::V4(_) => unreachable!(),
+            };
+        }
+
+        let matched = candidates.into_iter().find(|a| match a.ip {
+            IpAddr::V6(v6) => ipv6_matches_rule(&v6.to_string(), &rule),
+            IpAddr::V4(_) => false,
+        });
+
+        return match matched {
+            Some(a) => match a.ip {
+                IpAddr::V6(v6) => Ok(v6),
+                IpAddr::V4(_) => unreachable!(),
+            },
+            None => Err(IpDetectError {
+                message: format!(
+                    "no global unicast IPv6 on interface {} matched rule '{}'",
+                    device, ipv6_match
+                ),
+                fatal: false,
+            }),
+        };
+    }
+
     match candidates[0].ip {
         IpAddr::V6(v6) => Ok(v6),
         IpAddr::V4(_) => unreachable!(),
     }
+}
+
+fn ipv6_matches_rule(ip_str: &str, rule_lower: &str) -> bool {
+    if let Some(p) = rule_lower.strip_prefix("prefix:") {
+        return ip_str.starts_with(p);
+    }
+    if let Some(s) = rule_lower.strip_prefix("suffix:") {
+        return ip_str.ends_with(s);
+    }
+    if rule_lower.contains('*') {
+        return wildcard_match(rule_lower, ip_str);
+    }
+    if rule_lower.starts_with(':') {
+        return ip_str.ends_with(rule_lower);
+    }
+    if rule_lower.ends_with(':') {
+        return ip_str.starts_with(rule_lower);
+    }
+    ip_str.contains(rule_lower)
+}
+
+fn wildcard_match(pattern: &str, text: &str) -> bool {
+    let parts: Vec<&str> = pattern.split('*').collect();
+    if parts.len() == 1 {
+        return text == pattern;
+    }
+    let mut rest = text;
+    if !parts[0].is_empty() {
+        let Some(after) = rest.strip_prefix(parts[0]) else {
+            return false;
+        };
+        rest = after;
+    }
+    let last = parts[parts.len() - 1];
+    if !last.is_empty() {
+        let Some(before) = rest.strip_suffix(last) else {
+            return false;
+        };
+        rest = before;
+    }
+    for mid in &parts[1..parts.len() - 1] {
+        if mid.is_empty() {
+            continue;
+        }
+        let Some(pos) = rest.find(mid) else {
+            return false;
+        };
+        rest = &rest[pos + mid.len()..];
+    }
+    true
+}
+
+fn parse_and_validate_ip(
+    raw: &str,
+    record_type: RecordType,
+    source: &str,
+) -> Result<IpAddr, String> {
+    let trimmed = raw.trim();
+    match trimmed.parse::<IpAddr>() {
+        Ok(IpAddr::V4(v4)) if record_type == RecordType::A => {
+            if is_public_ipv4(v4) {
+                Ok(IpAddr::V4(v4))
+            } else {
+                Err(format!("{}: non-public IPv4 {}", source, v4))
+            }
+        }
+        Ok(IpAddr::V6(v6)) if record_type == RecordType::AAAA => {
+            if is_global_unicast_ipv6(v6) {
+                Ok(IpAddr::V6(v6))
+            } else {
+                Err(format!("{}: non-global IPv6 {}", source, v6))
+            }
+        }
+        Ok(other) => Err(format!(
+            "{}: family mismatch (got {}, expected {})",
+            source,
+            other,
+            record_type.as_str()
+        )),
+        Err(_) => Err(format!("{}: invalid ip response", source)),
+    }
+}
+
+pub fn detect_ip_via_cmd(
+    cmd: &str,
+    record_type: RecordType,
+    timeout_sec: u64,
+) -> Result<IpAddr, IpDetectError> {
+    if cmd.trim().is_empty() {
+        return Err(IpDetectError {
+            message: "ip_source is cmd but ip_cmd is empty".to_string(),
+            fatal: true,
+        });
+    }
+
+    let mut child = Command::new("/bin/sh")
+        .arg("-c")
+        .arg(cmd)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|e| IpDetectError {
+            message: format!("failed to spawn ip_cmd: {}", e),
+            fatal: false,
+        })?;
+
+    let deadline = Instant::now() + Duration::from_secs(timeout_sec.max(1));
+    let exit_status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(IpDetectError {
+                        message: format!("ip_cmd timed out after {}s", timeout_sec.max(1)),
+                        fatal: false,
+                    });
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            Err(e) => {
+                let _ = child.kill();
+                return Err(IpDetectError {
+                    message: format!("ip_cmd wait failed: {}", e),
+                    fatal: false,
+                });
+            }
+        }
+    };
+
+    if !exit_status.success() {
+        return Err(IpDetectError {
+            message: format!("ip_cmd exited with status {}", exit_status),
+            fatal: false,
+        });
+    }
+
+    let mut out = String::new();
+    if let Some(stdout) = child.stdout.take() {
+        let _ = stdout.take(4096).read_to_string(&mut out);
+    }
+    let first_line = out.lines().find(|l| !l.trim().is_empty()).unwrap_or("");
+    parse_and_validate_ip(first_line, record_type, "ip_cmd").map_err(|message| IpDetectError {
+        message,
+        fatal: false,
+    })
 }
 
 pub fn detect_ip_via_urls(
@@ -138,7 +351,7 @@ pub fn detect_ip_via_urls(
     record_type: RecordType,
     timeout_sec: u64,
 ) -> Result<(IpAddr, String), IpDetectError> {
-    detect_ip_via_urls_sticky(http, urls, record_type, timeout_sec, None)
+    detect_ip_via_urls_sticky(http, urls, record_type, timeout_sec, true, None)
 }
 
 pub fn detect_ip_via_urls_sticky(
@@ -146,6 +359,7 @@ pub fn detect_ip_via_urls_sticky(
     urls: &[String],
     record_type: RecordType,
     timeout_sec: u64,
+    force_family: bool,
     last_good_idx: Option<&AtomicUsize>,
 ) -> Result<(IpAddr, String), IpDetectError> {
     if urls.is_empty() {
@@ -154,6 +368,15 @@ pub fn detect_ip_via_urls_sticky(
             fatal: true,
         });
     }
+
+    let ip_family = if !force_family {
+        HttpIpFamily::Any
+    } else {
+        match record_type {
+            RecordType::A => HttpIpFamily::V4Only,
+            RecordType::AAAA => HttpIpFamily::V6Only,
+        }
+    };
 
     let len = urls.len();
     let start = last_good_idx
@@ -170,41 +393,19 @@ pub fn detect_ip_via_urls_sticky(
             headers: vec![("User-Agent".to_string(), "rddns/1.0".to_string())],
             body: None,
             timeout_sec,
+            ip_family,
         };
         match http.execute(&req) {
             Ok(resp) if (200..300).contains(&resp.status) => {
                 let text = resp.body_text();
-                let trimmed = text.trim();
-                match trimmed.parse::<IpAddr>() {
-                    Ok(IpAddr::V4(v4)) if record_type == RecordType::A => {
-                        if is_public_ipv4(v4) {
-                            if let Some(idx) = last_good_idx {
-                                idx.store(actual_idx, Ordering::Relaxed);
-                            }
-                            return Ok((IpAddr::V4(v4), url.clone()));
+                match parse_and_validate_ip(&text, record_type, url) {
+                    Ok(ip) => {
+                        if let Some(idx) = last_good_idx {
+                            idx.store(actual_idx, Ordering::Relaxed);
                         }
-                        errors.push(format!("{}: non-public IPv4 {}", url, v4));
+                        return Ok((ip, url.clone()));
                     }
-                    Ok(IpAddr::V6(v6)) if record_type == RecordType::AAAA => {
-                        if is_global_unicast_ipv6(v6) {
-                            if let Some(idx) = last_good_idx {
-                                idx.store(actual_idx, Ordering::Relaxed);
-                            }
-                            return Ok((IpAddr::V6(v6), url.clone()));
-                        }
-                        errors.push(format!("{}: non-global IPv6 {}", url, v6));
-                    }
-                    Ok(other) => {
-                        errors.push(format!(
-                            "{}: family mismatch (got {}, expected {})",
-                            url,
-                            other,
-                            record_type.as_str()
-                        ));
-                    }
-                    Err(_) => {
-                        errors.push(format!("{}: invalid ip response", url));
-                    }
+                    Err(err) => errors.push(err),
                 }
             }
             Ok(resp) => {
@@ -230,21 +431,34 @@ pub fn detect_record_ip(
     net: &dyn NetMonitor,
     http: &dyn HttpClient,
 ) -> Result<(IpAddr, String), IpDetectError> {
-    detect_record_ip_with_sticky(rec, ip4_urls, ip6_urls, http_timeout, net, http, None)
+    detect_record_ip_with_options(
+        rec,
+        ip4_urls,
+        ip6_urls,
+        true,
+        true,
+        http_timeout,
+        net,
+        http,
+        None,
+    )
 }
 
-pub fn detect_record_ip_with_sticky(
+#[allow(clippy::too_many_arguments)]
+pub fn detect_record_ip_with_options(
     rec: &RecordConfig,
     ip4_urls: &[String],
     ip6_urls: &[String],
+    ip4_force_v4: bool,
+    ip6_force_v6: bool,
     http_timeout: u64,
     net: &dyn NetMonitor,
     http: &dyn HttpClient,
     last_good_idx: Option<&AtomicUsize>,
 ) -> Result<(IpAddr, String), IpDetectError> {
-    let urls = match rec.record_type {
-        RecordType::A => ip4_urls,
-        RecordType::AAAA => ip6_urls,
+    let (urls, force_family) = match rec.record_type {
+        RecordType::A => (ip4_urls, ip4_force_v4),
+        RecordType::AAAA => (ip6_urls, ip6_force_v6),
     };
 
     match rec.ip_source {
@@ -256,6 +470,7 @@ pub fn detect_record_ip_with_sticky(
                         urls,
                         rec.record_type,
                         http_timeout,
+                        force_family,
                         last_good_idx,
                     )?;
                     return Ok((ip, format!("fallback via {}", url)));
@@ -277,7 +492,12 @@ pub fn detect_record_ip_with_sticky(
                         Ok((IpAddr::V4(ip), format!("via {}", rec.device)))
                     }
                     RecordType::AAAA => {
-                        let ip = select_ipv6_from_addrs(&addrs, &rec.device, rec.prefer_eui64)?;
+                        let ip = select_ipv6_from_addrs_filtered(
+                            &addrs,
+                            &rec.device,
+                            rec.prefer_eui64,
+                            &rec.ipv6_match,
+                        )?;
                         Ok((IpAddr::V6(ip), format!("via {}", rec.device)))
                     }
                 });
@@ -290,6 +510,7 @@ pub fn detect_record_ip_with_sticky(
                         urls,
                         rec.record_type,
                         http_timeout,
+                        force_family,
                         last_good_idx,
                     ) {
                         Ok((ip, url)) => Ok((ip, format!("fallback via {}", url))),
@@ -305,12 +526,36 @@ pub fn detect_record_ip_with_sticky(
                 Err(err) => Err(err),
             }
         }
+        IpSource::Cmd => match detect_ip_via_cmd(&rec.ip_cmd, rec.record_type, http_timeout) {
+            Ok(ip) => Ok((ip, "via cmd".to_string())),
+            Err(cmd_err) if !cmd_err.fatal && rec.fallback_to_url && !urls.is_empty() => {
+                match detect_ip_via_urls_sticky(
+                    http,
+                    urls,
+                    rec.record_type,
+                    http_timeout,
+                    force_family,
+                    last_good_idx,
+                ) {
+                    Ok((ip, url)) => Ok((ip, format!("fallback via {}", url))),
+                    Err(url_err) => Err(IpDetectError {
+                        message: format!(
+                            "cmd failed ({}); url fallback failed ({})",
+                            cmd_err.message, url_err.message
+                        ),
+                        fatal: false,
+                    }),
+                }
+            }
+            Err(err) => Err(err),
+        },
         IpSource::Url => {
             let (ip, url) = detect_ip_via_urls_sticky(
                 http,
                 urls,
                 rec.record_type,
                 http_timeout,
+                force_family,
                 last_good_idx,
             )?;
             Ok((ip, format!("via {}", url)))

@@ -158,4 +158,24 @@ fn hmac_primitives_and_utc_formatting() {
     assert_eq!(format_utc_date(0), "1970-01-01");
     assert_eq!(format_utc_iso8601(1_551_113_065), "2019-02-25T16:44:25Z");
     assert_eq!(format_utc_iso8601(1_709_208_000), "2024-02-29T12:00:00Z");
+
+    // Timezone offset parsing & formatting
+    use rddns::core::hmac::{format_timestamp_with_tz, parse_timezone_offset};
+    assert_eq!(
+        format_timestamp_with_tz(1_735_512_000, "Asia/Shanghai"),
+        "2024-12-30 06:40:00 +08:00"
+    );
+    assert_eq!(
+        format_timestamp_with_tz(1_735_512_000, "UTC+8"),
+        "2024-12-30 06:40:00 +08:00"
+    );
+    assert_eq!(
+        format_timestamp_with_tz(1_735_512_000, "-05:00"),
+        "2024-12-29 17:40:00 -05:00"
+    );
+    assert_eq!(
+        format_timestamp_with_tz(1_735_512_000, "UTC"),
+        "2024-12-29 22:40:00 UTC"
+    );
+    assert!(parse_timezone_offset("Invalid/Zone").is_err());
 }

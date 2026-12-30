@@ -1,15 +1,18 @@
 use crate::config::{Config, IpSource, RecordConfig, RecordType};
-use crate::core::ip::detect_record_ip_with_sticky;
+use crate::core::ip::detect_record_ip_with_options;
 use crate::core::redact::{Logger, Redactor};
 use crate::core::traits::{
     Clock, DnsResolver, HttpClient, NetEvent, NetMonitor, Notifier, NotifyEvent, NotifyEventKind,
 };
 use crate::providers::{ProviderContext, SyncAction, get_provider};
 use serde::Serialize;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::net::IpAddr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+
+type TickIpCacheKey = (IpSource, String, String, RecordType, bool, String, bool);
+type TickIpCache = HashMap<TickIpCacheKey, (IpAddr, String)>;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -360,6 +363,7 @@ impl Engine {
     }
 
     /// Runs one scheduling pass over all due records. Returns the IDs processed.
+    /// Reuses IP detection results within the same tick across records sharing identical probe parameters.
     pub fn tick(&mut self) -> Vec<String> {
         let now_mono = self.clock.now_mono_ms();
         let due_ids: Vec<String> = self
@@ -389,13 +393,14 @@ impl Engine {
             })
             .collect();
 
+        let mut tick_ip_cache: TickIpCache = HashMap::new();
         for id in &due_ids {
-            self.process_record(id);
+            self.process_record(id, &mut tick_ip_cache);
         }
         due_ids
     }
 
-    fn process_record(&mut self, id: &str) {
+    fn process_record(&mut self, id: &str, tick_ip_cache: &mut TickIpCache) {
         let now_unix = self.clock.now_unix();
         let now_mono = self.clock.now_mono_ms();
 
@@ -430,27 +435,45 @@ impl Engine {
             return;
         }
 
-        let sticky = match cfg.record_type {
-            RecordType::A => &self.last_good_ip4_url,
-            RecordType::AAAA => &self.last_good_ip6_url,
-        };
-        let (detected_ip, _source) = match detect_record_ip_with_sticky(
-            &cfg,
-            &self.config.global.ip4_urls,
-            &self.config.global.ip6_urls,
-            self.config.global.http_timeout,
-            self.net.as_ref(),
-            self.http.as_ref(),
-            Some(sticky),
-        ) {
-            Ok(res) => res,
-            Err(err) => {
-                if err.fatal {
-                    self.mark_halted(id, prev_state, err.message, None);
-                } else {
-                    self.mark_backoff(id, prev_state, err.message, None);
+        let cache_key: TickIpCacheKey = (
+            cfg.ip_source,
+            cfg.device.clone(),
+            cfg.ip_cmd.clone(),
+            cfg.record_type,
+            cfg.prefer_eui64,
+            cfg.ipv6_match.clone(),
+            cfg.fallback_to_url,
+        );
+        let (detected_ip, _source) = if let Some(cached) = tick_ip_cache.get(&cache_key) {
+            cached.clone()
+        } else {
+            let sticky = match cfg.record_type {
+                RecordType::A => &self.last_good_ip4_url,
+                RecordType::AAAA => &self.last_good_ip6_url,
+            };
+            match detect_record_ip_with_options(
+                &cfg,
+                &self.config.global.ip4_urls,
+                &self.config.global.ip6_urls,
+                self.config.global.ip4_force_v4,
+                self.config.global.ip6_force_v6,
+                self.config.global.http_timeout,
+                self.net.as_ref(),
+                self.http.as_ref(),
+                Some(sticky),
+            ) {
+                Ok(res) => {
+                    tick_ip_cache.insert(cache_key, res.clone());
+                    res
                 }
-                return;
+                Err(err) => {
+                    if err.fatal {
+                        self.mark_halted(id, prev_state, err.message, None);
+                    } else {
+                        self.mark_backoff(id, prev_state, err.message, None);
+                    }
+                    return;
+                }
             }
         };
 
@@ -719,10 +742,12 @@ impl Engine {
             RecordType::A => &self.last_good_ip4_url,
             RecordType::AAAA => &self.last_good_ip6_url,
         };
-        let detected = detect_record_ip_with_sticky(
+        let detected = detect_record_ip_with_options(
             cfg,
             &self.config.global.ip4_urls,
             &self.config.global.ip6_urls,
+            self.config.global.ip4_force_v4,
+            self.config.global.ip6_force_v6,
             self.config.global.http_timeout,
             self.net.as_ref(),
             self.http.as_ref(),

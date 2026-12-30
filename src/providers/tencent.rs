@@ -1,6 +1,6 @@
 use crate::config::RecordConfig;
 use crate::core::hmac::{format_utc_date, hmac_sha256, hmac_sha256_hex, sha256_hex};
-use crate::core::traits::{HttpMethod, HttpRequest};
+use crate::core::traits::{HttpIpFamily, HttpMethod, HttpRequest};
 use crate::providers::{
     DnsProvider, ProviderContext, ProviderError, SyncAction, SyncOutcome, split_domain_by_zones,
     split_domain_with_explicit_zone,
@@ -197,6 +197,7 @@ fn tencent_rpc(
         ],
         body: Some(body),
         timeout_sec: ctx.http_timeout,
+        ip_family: HttpIpFamily::Any,
     };
 
     let resp = ctx

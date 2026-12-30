@@ -1,0 +1,140 @@
+{
+  "global": {
+    "log_level": "info",
+    "timezone": "Asia/Shanghai",
+    "check_interval": 600,
+    "debounce_sec": 5,
+    "http_timeout": 15,
+    "dns_timeout": 3,
+    "max_backoff": 3600,
+    "ca_file": "",
+    "dns_servers": [],
+    "ip4_urls": [
+      "https://4.ipw.cn",
+      "https://api4.ipify.org",
+      "https://ipv4.icanhazip.com"
+    ],
+    "ip4_force_v4": true,
+    "ip6_urls": [
+      "https://6.ipw.cn",
+      "https://api6.ipify.org",
+      "https://ipv6.icanhazip.com"
+    ],
+    "ip6_force_v6": true,
+    "webhook": {
+      "enabled": false,
+      "type": "telegram",
+      "url": "",
+      "method": "POST",
+      "timeout": 10,
+      "ca_file": "",
+      "insecure_skip_verify": false,
+      "headers": {},
+      "bot_token": "YOUR_TELEGRAM_BOT_TOKEN",
+      "chat_id": "YOUR_CHAT_ID",
+      "parse_mode": "HTML",
+      "title_template": "",
+      "body_template": "",
+      "event_templates": {
+        "ip_updated": {
+          "title": "",
+          "body": ""
+        },
+        "halted": {
+          "title": "",
+          "body": ""
+        }
+      }
+    }
+  },
+  "records": [
+    {
+      "id": "home_cf_v4",
+      "enabled": true,
+      "provider": "cloudflare",
+      "domain": "home.example.com",
+      "zone": "",
+      "record_type": "A",
+      "ip_source": "interface",
+      "device": "pppoe-wan",
+      "ip_cmd": "",
+      "ipv6_match": "",
+      "fallback_to_url": true,
+      "prefer_eui64": false,
+      "ttl": 300,
+      "proxied": false,
+      "credentials": {
+        "token": "YOUR_CLOUDFLARE_API_TOKEN",
+        "access_key_id": "",
+        "access_key_secret": "",
+        "zone_id": ""
+      }
+    },
+    {
+      "id": "home_cf_v6",
+      "enabled": true,
+      "provider": "cloudflare",
+      "domain": "home.example.com",
+      "zone": "",
+      "record_type": "AAAA",
+      "ip_source": "interface",
+      "device": "pppoe-wan",
+      "ip_cmd": "",
+      "ipv6_match": "240e:",
+      "fallback_to_url": false,
+      "prefer_eui64": true,
+      "ttl": 300,
+      "proxied": false,
+      "credentials": {
+        "token": "YOUR_CLOUDFLARE_API_TOKEN",
+        "access_key_id": "",
+        "access_key_secret": "",
+        "zone_id": ""
+      }
+    },
+    {
+      "id": "nas_aliyun_v4",
+      "enabled": false,
+      "provider": "aliyun",
+      "domain": "nas.example.com.cn",
+      "zone": "",
+      "record_type": "A",
+      "ip_source": "url",
+      "device": "",
+      "ip_cmd": "",
+      "ipv6_match": "",
+      "fallback_to_url": false,
+      "prefer_eui64": false,
+      "ttl": 600,
+      "proxied": false,
+      "credentials": {
+        "token": "",
+        "access_key_id": "YOUR_ALIYUN_ACCESS_KEY_ID",
+        "access_key_secret": "YOUR_ALIYUN_ACCESS_KEY_SECRET",
+        "zone_id": ""
+      }
+    },
+    {
+      "id": "lab_tencent_cmd",
+      "enabled": false,
+      "provider": "tencent",
+      "domain": "lab.example.com",
+      "zone": "",
+      "record_type": "A",
+      "ip_source": "cmd",
+      "device": "",
+      "ip_cmd": "curl -fsS --max-time 5 https://4.ipw.cn",
+      "ipv6_match": "",
+      "fallback_to_url": true,
+      "prefer_eui64": false,
+      "ttl": 600,
+      "proxied": false,
+      "credentials": {
+        "token": "",
+        "access_key_id": "YOUR_TENCENT_SECRET_ID",
+        "access_key_secret": "YOUR_TENCENT_SECRET_KEY",
+        "zone_id": ""
+      }
+    }
+  ]
+}

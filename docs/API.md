@@ -49,6 +49,10 @@ rddnsd ctl get_record '{"record":"home_v4"}'
 
 # 执行只读 Dry-Run 诊断
 rddnsd ctl diagnose_record '{"record":"home_v4"}'
+
+# 通知模板预览（dry_run 不发真实请求）与实发测试
+rddnsd ctl test_notify '{"dry_run":true,"event":"ip_updated"}'
+rddnsd ctl test_notify '{"dry_run":false,"event":"ip_updated"}'
 ```
 
 ---
@@ -161,7 +165,7 @@ rddnsd ctl diagnose_record '{"record":"home_v4"}'
       {
         "id": "telegram",
         "required_fields": ["chat_id"],
-        "optional_fields": ["bot_token", "url", "title_template", "body_template", "event_templates", "headers", "ca_file", "insecure_skip_verify"]
+        "optional_fields": ["bot_token", "url", "parse_mode", "title_template", "body_template", "event_templates", "headers", "ca_file", "insecure_skip_verify"]
       }
     ],
     "events": ["ip_updated", "backoff_reached", "halted", "recovered"],
@@ -177,7 +181,8 @@ rddnsd ctl diagnose_record '{"record":"home_v4"}'
       "consecutive_failures",
       "error",
       "timestamp",
-      "time_utc"
+      "time_utc",
+      "time_local"
     ]
   }
   ```
@@ -300,7 +305,30 @@ rddnsd ctl diagnose_record '{"record":"home_v4"}'
 
 ---
 
-### 3.9 `reload_config` — 原子热重载配置
+### 3.9 `test_notify` — 测试通知与模板 Dry-Run 预览
+
+用于验证当前通知渠道配置与模板渲染结果。支持 `dry_run: true` 只做本地模板渲染预览（不发网络请求），以及 `dry_run: false` 经独立 Webhook TLS 上下文实际发送测试消息。
+
+- **请求（Dry-Run 预览）**：`{"method": "test_notify", "params": {"dry_run": true, "event": "ip_updated"}}`
+- **请求（真实发送）**：`{"method": "test_notify", "params": {"dry_run": false, "event": "ip_updated"}}`
+  - `dry_run`：可选布尔值，默认 `false`。
+  - `event`：可选事件名（`ip_updated` / `backoff_reached` / `halted` / `recovered`），默认 `ip_updated`。
+- **响应 `data`**：
+  ```json
+  {
+    "dry_run": true,
+    "sent": false,
+    "http_status": 0,
+    "ms": 0,
+    "method": "POST",
+    "url": "https://api.telegram.org/bot***REDACTED***/sendMessage",
+    "body": "{\"chat_id\":\"987654321\",\"parse_mode\":\"HTML\",\"text\":\"<b>RDDNS 更新成功</b>\\n\\n服务商：<code>cloudflare</code>\\n域名：<code>test.example.com</code>\\n记录类型：<code>A</code>\\n原地址：<code>203.0.113.1</code>\\n新地址：<code>203.0.113.2</code>\\n更新时间：<code>2026-12-30 16:18:08 +08:00</code>\"}"
+  }
+  ```
+
+---
+
+### 3.10 `reload_config` — 原子热重载配置
 
 重新读取 `--config` 指定的 JSON 文件。整个流程严格原子化：先完成配置校验、主链路严格 TLS 客户端、UDP DNS 解析器与 Webhook 客户端的完整构建，**全部成功后一次性提交切换**；任意步骤失败均返回 `ok: false` 并完整保留旧配置与旧运行态。
 
@@ -329,6 +357,7 @@ rddnsd ctl diagnose_record '{"record":"home_v4"}'
 {
   "global": {
     "log_level": "info",
+    "timezone": "Asia/Shanghai",
     "check_interval": 600,
     "debounce_sec": 5,
     "http_timeout": 15,
@@ -341,11 +370,13 @@ rddnsd ctl diagnose_record '{"record":"home_v4"}'
       "https://api4.ipify.org",
       "https://ipv4.icanhazip.com"
     ],
+    "ip4_force_v4": true,
     "ip6_urls": [
       "https://6.ipw.cn",
       "https://api6.ipify.org",
       "https://ipv6.icanhazip.com"
     ],
+    "ip6_force_v6": true,
     "webhook": {
       "enabled": false,
       "type": "custom",
@@ -357,6 +388,7 @@ rddnsd ctl diagnose_record '{"record":"home_v4"}'
       "headers": {},
       "bot_token": "",
       "chat_id": "",
+      "parse_mode": "",
       "title_template": "",
       "body_template": "",
       "event_templates": {}
@@ -372,6 +404,8 @@ rddnsd ctl diagnose_record '{"record":"home_v4"}'
       "record_type": "A",
       "ip_source": "interface",
       "device": "pppoe-wan",
+      "ip_cmd": "",
+      "ipv6_match": "",
       "fallback_to_url": false,
       "prefer_eui64": false,
       "ttl": 300,
@@ -389,10 +423,13 @@ rddnsd ctl diagnose_record '{"record":"home_v4"}'
 
 ### 关键字段与兜底行为说明
 
-1. **`global.dns_servers`**：可选数组。优先使用显式配置项；为空时自动解析系统 `/etc/resolv.conf` 中的 `nameserver`；并自动追加 `223.5.5.5:53`、`119.29.29.29:53`、`1.1.1.1:53` 作为多级回退。
-2. **`records[].fallback_to_url`**：当 `ip_source == "interface"` 且网卡读取失败、仅存在私网/CGNAT IPv4 或无有效全局单播 IPv6 时，设为 `true` 可自动回退至 `ip4_urls` / `ip6_urls` 执行多级 URL 探测。
-3. **`records[].proxied`**：仅 Cloudflare 生效。开启后自动跳过 `detected_ip == dns_ip` 比对，改用 `detected_ip == last_synced_ip` 短路，避免代理边缘 IP 引发重复更新。
-4. **TLS 安全边界**：主链路（DNS API 与公网 IP 探测）强制严格校验服务器证书（内置 `webpki-roots`，可选 `global.ca_file`），不提供跳过开关；`global.webhook` 使用独立 TLS 上下文，按需支持 `webhook.ca_file` 或 `webhook.insecure_skip_verify`。
+1. **`global.timezone`（命令行 `--timezone <tz>` / `-z <tz>` 可覆盖）**：用于通知默认模板的 `更新时间` 与 `{{time_local}}` 占位符，默认 `UTC`；支持 `UTC`、`Asia/Shanghai`、`+08:00`、`UTC+8`、`-05:00` 等标准偏移格式。
+2. **`global.dns_servers`**：可选数组。优先使用显式配置项；为空时自动解析系统 `/etc/resolv.conf` 中的 `nameserver`；并自动追加 `223.5.5.5:53`、`119.29.29.29:53`、`1.1.1.1:53` 作为多级回退。
+2. **`global.ip4_force_v4` / `global.ip6_force_v6`**：默认均为 `true`，探测公网 IP 时分别强制 IPv4-only / IPv6-only 拨号，避免双栈探测站（如 `https://ip.sb`）返回错误协议族；用户可按需单独关闭。
+3. **`records[].ip_source` 与 `ip_cmd`**：支持 `interface`、`url` 与 `cmd`（通过 `/bin/sh -c <ip_cmd>` 带超时读取 stdout 首行公网 IP）。开启 `fallback_to_url: true` 后，当网卡或外部命令失败/仅含私网地址时自动回退至 `ip4_urls` / `ip6_urls` 执行多级探测；同一调度周期内共享相同探测条件的多条记录自动复用探测结果。
+4. **`records[].ipv6_match`**：IPv6 网卡模式下的可选精准筛选规则（零正则依赖），支持 `@<n>`（1-based 序号）、`prefix:<str>` 或 `<str>:`（前缀）、`suffix:<str>` 或 `:<str>`（后缀）、`*` 通配符（如 `240e:*:100`）及子串匹配。
+5. **`records[].proxied`**：仅 Cloudflare 生效。开启后自动跳过 `detected_ip == dns_ip` 比对，改用 `detected_ip == last_synced_ip` 短路，避免代理边缘 IP 引发重复更新。
+6. **TLS 安全边界**：主链路（DNS API 与公网 IP 探测）强制严格校验服务器证书（内置 `webpki-roots`，可选 `global.ca_file`），不提供跳过开关；`global.webhook` 使用独立 TLS 上下文，按需支持 `webhook.ca_file` 或 `webhook.insecure_skip_verify`。
 
 ---
 
@@ -413,7 +450,7 @@ rddnsd ctl diagnose_record '{"record":"home_v4"}'
 3. 内置默认摘要文案
 
 支持的占位符变量（也可通过 `list_notify_channels` 动态获取）：
-`{{event}}`、`{{domain}}`、`{{record_id}}`、`{{provider}}`、`{{record_type}}`、`{{state}}`、`{{old_ip}}`、`{{new_ip}}`、`{{consecutive_failures}}`、`{{error}}`、`{{timestamp}}`、`{{time_utc}}`。
+`{{event}}`、`{{domain}}`、`{{record_id}}`、`{{provider}}`、`{{record_type}}`、`{{state}}`、`{{old_ip}}`、`{{new_ip}}`、`{{consecutive_failures}}`、`{{error}}`、`{{timestamp}}`、`{{time_utc}}`、`{{time_local}}`。
 
 - `bark` 与 `telegram` 渲染纯文本后由 `serde_json` 统一序列化，天然免疫引号/换行转义问题；
 - `custom` 在 `Content-Type` 为 `application/json` 时，自动对占位符值执行 JSON 字符串内容转义。
@@ -423,19 +460,20 @@ rddnsd ctl diagnose_record '{"record":"home_v4"}'
 向 `webhook.url`（例如 `https://api.day.app/<key>` 或自建 Bark 地址）发送 `POST application/json`：
 ```json
 {
-  "title": "RDDNS IP Updated: home.example.com",
-  "body": "record=home_v4 (A) 203.0.113.9 -> 203.0.113.10",
+  "title": "RDDNS 更新成功",
+  "body": "服务商：cloudflare\n域名：home.example.com\n记录类型：A\n原地址：203.0.113.9\n新地址：203.0.113.10\n更新时间：2024-12-30 06:40:00 +08:00",
   "group": "rddns"
 }
 ```
 
 ### 6.3 `type = "telegram"`
 
-向 `webhook.url`（为空时自动拼接 `https://api.telegram.org/bot<bot_token>/sendMessage`）发送 `POST application/json`：
+向 `webhook.url`（为空时自动拼接 `https://api.telegram.org/bot<bot_token>/sendMessage`）发送 `POST application/json`。未配置自定义模板时默认使用 `parse_mode = "HTML"` 富文本格式（粗体标题 + `<code>` 等宽高亮便于一键复制 IP，并自动转义 `&`/`<`/`>`）；配置自定义模板时可按需指定 `parse_mode`（`HTML` / `Markdown` / `MarkdownV2`）：
 ```json
 {
   "chat_id": "987654321",
-  "text": "RDDNS IP Updated: home.example.com\nrecord=home_v4 (A) 203.0.113.9 -> 203.0.113.10"
+  "parse_mode": "HTML",
+  "text": "<b>RDDNS 更新成功</b>\n\n服务商：<code>cloudflare</code>\n域名：<code>home.example.com</code>\n记录类型：<code>A</code>\n原地址：<code>203.0.113.9</code>\n新地址：<code>203.0.113.10</code>\n更新时间：<code>2024-12-30 06:40:00 +08:00</code>"
 }
 ```
 

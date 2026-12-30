@@ -4,9 +4,12 @@ use rddns::adapters::net_netlink::NetlinkMonitor;
 use rddns::config::Config;
 use rddns::control::{ControlEnvelope, ControlServer, error_json, ok_json};
 use rddns::core::engine::Engine;
-use rddns::core::notify::{WEBHOOK_VARIABLES, WebhookNotifier};
+use rddns::core::hmac::parse_timezone_offset;
+use rddns::core::notify::{
+    WEBHOOK_VARIABLES, WebhookNotifier, parse_notify_event_kind, run_test_notify_with_tz,
+};
 use rddns::core::redact::{LogLevel, Logger, Redactor};
-use rddns::core::traits::{NetMonitor, NoopNotifier, Notifier, SystemClock};
+use rddns::core::traits::{Clock, HttpClient, NetMonitor, NoopNotifier, Notifier, SystemClock};
 use serde_json::json;
 use std::env;
 use std::io::{BufRead, BufReader, Write};
@@ -70,6 +73,7 @@ enum CliCommand {
     Daemon {
         config_path: String,
         socket_path: String,
+        timezone_override: Option<String>,
     },
     Ctl {
         socket_path: String,
@@ -81,6 +85,7 @@ enum CliCommand {
 fn parse_args() -> Result<CliCommand, String> {
     let mut config_path = String::from("/var/run/rddns/config.json");
     let mut socket_path = String::from("/var/run/rddns/control.sock");
+    let mut timezone_override: Option<String> = None;
 
     let mut args = env::args().skip(1).peekable();
     if args.peek().map(String::as_str) == Some("ctl") {
@@ -97,7 +102,7 @@ fn parse_args() -> Result<CliCommand, String> {
                 "--help" | "-h" => {
                     println!(
                         "Usage: rddnsd ctl [--socket <path>] <method> [<params_json>]\n\
-                         Methods: get_health, get_status, get_record, reload_config, sync_record, diagnose_record, clear_record_error, list_dns_providers, list_notify_channels"
+                         Methods: get_health, get_status, get_record, reload_config, sync_record, diagnose_record, clear_record_error, test_notify, list_dns_providers, list_notify_channels"
                     );
                     process::exit(0);
                 }
@@ -130,6 +135,13 @@ fn parse_args() -> Result<CliCommand, String> {
                     .next()
                     .ok_or_else(|| "--socket requires a path".to_string())?;
             }
+            "--timezone" | "-z" => {
+                let tz = args.next().ok_or_else(|| {
+                    "--timezone requires a value (e.g. Asia/Shanghai or +08:00)".to_string()
+                })?;
+                parse_timezone_offset(&tz)?;
+                timezone_override = Some(tz);
+            }
             "--version" | "-V" => {
                 println!("rddnsd {}", env!("CARGO_PKG_VERSION"));
                 process::exit(0);
@@ -137,10 +149,11 @@ fn parse_args() -> Result<CliCommand, String> {
             "--help" | "-h" => {
                 println!(
                     "Usage:\n  \
-                     rddnsd [--config <path>] [--socket <path>]\n  \
+                     rddnsd [--config <path>] [--socket <path>] [--timezone <tz>]\n  \
                      rddnsd ctl [--socket <path>] <method> [<params_json>]\n\
                      Default config: /var/run/rddns/config.json\n\
-                     Default socket: /var/run/rddns/control.sock"
+                     Default socket: /var/run/rddns/control.sock\n\
+                     Timezone examples: UTC, Asia/Shanghai, +08:00, UTC+8"
                 );
                 process::exit(0);
             }
@@ -153,6 +166,7 @@ fn parse_args() -> Result<CliCommand, String> {
     Ok(CliCommand::Daemon {
         config_path,
         socket_path,
+        timezone_override,
     })
 }
 
@@ -205,13 +219,14 @@ fn build_notifier(cfg: &Config, logger: Arc<Logger>) -> Result<Arc<dyn Notifier>
     )?);
     Ok(Arc::new(WebhookNotifier::spawn(
         cfg.global.webhook.clone(),
+        cfg.global.timezone.clone(),
         webhook_http,
         logger,
     )))
 }
 
 fn main() {
-    let (config_path, socket_path) = match parse_args() {
+    let (config_path, socket_path, timezone_override) = match parse_args() {
         Ok(CliCommand::Ctl {
             socket_path,
             method,
@@ -227,20 +242,24 @@ fn main() {
         Ok(CliCommand::Daemon {
             config_path,
             socket_path,
-        }) => (config_path, socket_path),
+            timezone_override,
+        }) => (config_path, socket_path, timezone_override),
         Err(e) => {
             eprintln!("[rddns][ERROR] {}", e);
             process::exit(2);
         }
     };
 
-    let config = match Config::load_from_path(&config_path) {
+    let mut config = match Config::load_from_path(&config_path) {
         Ok(c) => c,
         Err(e) => {
             eprintln!("[rddns][ERROR] {}", e);
             process::exit(1);
         }
     };
+    if let Some(ref tz) = timezone_override {
+        config.global.timezone = tz.clone();
+    }
 
     let redactor = Arc::new(Redactor::new(config.collect_secrets()));
     let logger = Arc::new(Logger::new(
@@ -318,7 +337,7 @@ fn main() {
         http,
         dns,
         Arc::clone(&net) as Arc<dyn NetMonitor>,
-        clock,
+        Arc::clone(&clock) as Arc<dyn Clock>,
         notifier,
         Arc::clone(&redactor),
         Arc::clone(&logger),
@@ -332,13 +351,26 @@ fn main() {
 
     while !STOP_FLAG.load(Ordering::SeqCst) {
         if RELOAD_FLAG.swap(false, Ordering::SeqCst)
-            && let Err(e) = reload_config(&config_path, &mut engine, &logger)
+            && let Err(e) = reload_config(
+                &config_path,
+                timezone_override.as_deref(),
+                &mut engine,
+                &logger,
+            )
         {
             logger.error(&format!("config reload failed: {}", e));
         }
 
         while let Some(env) = control.try_recv() {
-            handle_control(env, &config_path, &mut engine, &redactor, &logger);
+            handle_control(
+                env,
+                &config_path,
+                timezone_override.as_deref(),
+                &mut engine,
+                clock.as_ref(),
+                &redactor,
+                &logger,
+            );
         }
 
         let _ = engine.tick();
@@ -374,11 +406,15 @@ fn main() {
 
 fn reload_config(
     config_path: &str,
+    timezone_override: Option<&str>,
     engine: &mut Engine,
     logger: &Arc<Logger>,
 ) -> Result<Vec<String>, String> {
     // Atomic reload: parse, validate, and build all new clients before mutating live state.
-    let new_cfg = Config::load_from_path(config_path)?;
+    let mut new_cfg = Config::load_from_path(config_path)?;
+    if let Some(tz) = timezone_override {
+        new_cfg.global.timezone = tz.to_string();
+    }
     let main_ca = if new_cfg.global.ca_file.trim().is_empty() {
         None
     } else {
@@ -402,10 +438,13 @@ fn reload_config(
     Ok(queued)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn handle_control(
     env: ControlEnvelope,
     config_path: &str,
+    timezone_override: Option<&str>,
     engine: &mut Engine,
+    clock: &dyn Clock,
     redactor: &Redactor,
     logger: &Arc<Logger>,
 ) {
@@ -483,7 +522,7 @@ fn handle_control(
                 {
                     "id": "telegram",
                     "required_fields": ["chat_id"],
-                    "optional_fields": ["bot_token", "url", "title_template", "body_template", "event_templates", "headers", "ca_file", "insecure_skip_verify"]
+                    "optional_fields": ["bot_token", "url", "parse_mode", "title_template", "body_template", "event_templates", "headers", "ca_file", "insecure_skip_verify"]
                 }
             ],
             "events": ["ip_updated", "backoff_reached", "halted", "recovered"],
@@ -521,7 +560,55 @@ fn handle_control(
             },
             _ => safe_err("params.record is required for diagnose_record"),
         },
-        "reload_config" => match reload_config(config_path, engine, logger) {
+        "test_notify" => {
+            let dry_run = env
+                .request
+                .params
+                .get("dry_run")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let event_raw = env.request.params.get("event").and_then(|v| v.as_str());
+            match parse_notify_event_kind(event_raw) {
+                Err(e) => safe_err(&e),
+                Ok(kind) => {
+                    let wh = &engine.config().global.webhook;
+                    let tz = engine.config().global.timezone.as_str();
+                    let res = if dry_run {
+                        run_test_notify_with_tz(
+                            None,
+                            wh,
+                            kind,
+                            clock.now_unix(),
+                            tz,
+                            true,
+                            redactor,
+                        )
+                    } else {
+                        let ca = (!wh.ca_file.trim().is_empty()).then_some(wh.ca_file.as_str());
+                        match UreqHttpClient::new_webhook(ca, wh.insecure_skip_verify, wh.timeout) {
+                            Ok(client) => run_test_notify_with_tz(
+                                Some(&client as &dyn HttpClient),
+                                wh,
+                                kind,
+                                clock.now_unix(),
+                                tz,
+                                false,
+                                redactor,
+                            ),
+                            Err(e) => Err(e),
+                        }
+                    };
+                    match res {
+                        Ok(report) => match serde_json::to_value(report) {
+                            Ok(v) => ok_json(v),
+                            Err(e) => safe_err(&e.to_string()),
+                        },
+                        Err(e) => safe_err(&e),
+                    }
+                }
+            }
+        }
+        "reload_config" => match reload_config(config_path, timezone_override, engine, logger) {
             Ok(queued) => ok_json(json!({ "queued": queued })),
             Err(e) => safe_err(&e),
         },

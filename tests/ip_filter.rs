@@ -207,6 +207,8 @@ fn interface_private_ip_falls_back_to_url_when_enabled() {
         record_type: RecordType::A,
         ip_source: IpSource::Interface,
         device: "eth0".to_string(),
+        ip_cmd: String::new(),
+        ipv6_match: String::new(),
         fallback_to_url: true,
         prefer_eui64: false,
         ttl: 300,
@@ -253,7 +255,7 @@ fn url_probe_sticky_prefers_last_good_source() {
         }),
     ]);
     let (ip1, src1) =
-        detect_ip_via_urls_sticky(&http1, &urls, RecordType::A, 5, Some(&sticky)).unwrap();
+        detect_ip_via_urls_sticky(&http1, &urls, RecordType::A, 5, true, Some(&sticky)).unwrap();
     assert_eq!(ip1, "203.0.113.11".parse::<IpAddr>().unwrap());
     assert_eq!(src1, "https://b.example");
     assert_eq!(sticky.load(Ordering::Relaxed), 1);
@@ -266,7 +268,7 @@ fn url_probe_sticky_prefers_last_good_source() {
         body: b"203.0.113.12\n".to_vec(),
     })]);
     let (ip2, src2) =
-        detect_ip_via_urls_sticky(&http2, &urls, RecordType::A, 5, Some(&sticky)).unwrap();
+        detect_ip_via_urls_sticky(&http2, &urls, RecordType::A, 5, true, Some(&sticky)).unwrap();
     assert_eq!(ip2, "203.0.113.12".parse::<IpAddr>().unwrap());
     assert_eq!(src2, "https://b.example");
     assert_eq!(*http2.seen_urls.lock().unwrap(), vec!["https://b.example"]);
@@ -281,8 +283,87 @@ fn url_probe_sticky_prefers_last_good_source() {
         }),
     ]);
     let (ip3, src3) =
-        detect_ip_via_urls_sticky(&http3, &urls, RecordType::A, 5, Some(&sticky)).unwrap();
+        detect_ip_via_urls_sticky(&http3, &urls, RecordType::A, 5, true, Some(&sticky)).unwrap();
     assert_eq!(ip3, "203.0.113.13".parse::<IpAddr>().unwrap());
     assert_eq!(src3, "https://c.example");
     assert_eq!(sticky.load(Ordering::Relaxed), 2);
+}
+
+#[test]
+fn ipv6_match_supports_index_prefix_suffix_and_wildcard() {
+    use rddns::core::ip::select_ipv6_from_addrs_filtered;
+
+    let addrs = vec![
+        InterfaceAddr {
+            ip: IpAddr::V6("240e:3b0:1::100".parse().unwrap()),
+            prefix_len: 64,
+            preferred_lft: 3600,
+            valid_lft: 86400,
+            is_temporary: false,
+            is_deprecated: false,
+        },
+        InterfaceAddr {
+            ip: IpAddr::V6("2409:8a55:2::200".parse().unwrap()),
+            prefix_len: 64,
+            preferred_lft: 3600,
+            valid_lft: 7200,
+            is_temporary: false,
+            is_deprecated: false,
+        },
+    ];
+
+    assert_eq!(
+        select_ipv6_from_addrs_filtered(&addrs, "eth0", false, "@1").unwrap(),
+        "240e:3b0:1::100".parse::<Ipv6Addr>().unwrap()
+    );
+    assert_eq!(
+        select_ipv6_from_addrs_filtered(&addrs, "eth0", false, "@2").unwrap(),
+        "2409:8a55:2::200".parse::<Ipv6Addr>().unwrap()
+    );
+    assert_eq!(
+        select_ipv6_from_addrs_filtered(&addrs, "eth0", false, "2409:").unwrap(),
+        "2409:8a55:2::200".parse::<Ipv6Addr>().unwrap()
+    );
+    assert_eq!(
+        select_ipv6_from_addrs_filtered(&addrs, "eth0", false, "::200").unwrap(),
+        "2409:8a55:2::200".parse::<Ipv6Addr>().unwrap()
+    );
+    assert_eq!(
+        select_ipv6_from_addrs_filtered(&addrs, "eth0", false, "2409:*:200").unwrap(),
+        "2409:8a55:2::200".parse::<Ipv6Addr>().unwrap()
+    );
+    assert!(select_ipv6_from_addrs_filtered(&addrs, "eth0", false, "@3").is_err());
+    assert!(select_ipv6_from_addrs_filtered(&addrs, "eth0", false, "::999").is_err());
+}
+
+#[test]
+fn cmd_ip_source_and_force_family_flag() {
+    use rddns::core::ip::{detect_ip_via_cmd, detect_ip_via_urls_sticky};
+    use rddns::core::traits::HttpIpFamily;
+
+    // Valid command returning public IPv4
+    let ip = detect_ip_via_cmd("printf '203.0.113.55\\n'", RecordType::A, 3).unwrap();
+    assert_eq!(ip, "203.0.113.55".parse::<IpAddr>().unwrap());
+
+    // Verify force_family toggles HttpIpFamily
+    struct CaptureFamilyHttp(Mutex<Vec<HttpIpFamily>>);
+    impl HttpClient for CaptureFamilyHttp {
+        fn execute(&self, req: &HttpRequest) -> Result<HttpResponse, HttpError> {
+            self.0.lock().unwrap().push(req.ip_family);
+            Ok(HttpResponse {
+                status: 200,
+                headers: vec![],
+                body: b"203.0.113.66\n".to_vec(),
+            })
+        }
+    }
+
+    let cap = CaptureFamilyHttp(Mutex::new(Vec::new()));
+    let urls = vec!["https://ip.sb".to_string()];
+    detect_ip_via_urls_sticky(&cap, &urls, RecordType::A, 5, true, None).unwrap();
+    detect_ip_via_urls_sticky(&cap, &urls, RecordType::A, 5, false, None).unwrap();
+    assert_eq!(
+        *cap.0.lock().unwrap(),
+        vec![HttpIpFamily::V4Only, HttpIpFamily::Any]
+    );
 }

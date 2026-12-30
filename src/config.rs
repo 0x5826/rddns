@@ -15,6 +15,8 @@ pub struct Config {
 pub struct GlobalConfig {
     #[serde(default = "default_log_level")]
     pub log_level: String,
+    #[serde(default = "default_timezone")]
+    pub timezone: String,
     #[serde(default = "default_check_interval")]
     pub check_interval: u64,
     #[serde(default = "default_debounce_sec")]
@@ -31,8 +33,12 @@ pub struct GlobalConfig {
     pub dns_servers: Vec<String>,
     #[serde(default = "default_ip4_urls")]
     pub ip4_urls: Vec<String>,
+    #[serde(default = "default_true")]
+    pub ip4_force_v4: bool,
     #[serde(default = "default_ip6_urls")]
     pub ip6_urls: Vec<String>,
+    #[serde(default = "default_true")]
+    pub ip6_force_v6: bool,
     #[serde(default)]
     pub webhook: WebhookConfig,
 }
@@ -41,6 +47,7 @@ impl Default for GlobalConfig {
     fn default() -> Self {
         Self {
             log_level: default_log_level(),
+            timezone: default_timezone(),
             check_interval: default_check_interval(),
             debounce_sec: default_debounce_sec(),
             http_timeout: default_http_timeout(),
@@ -49,7 +56,9 @@ impl Default for GlobalConfig {
             ca_file: String::new(),
             dns_servers: Vec::new(),
             ip4_urls: default_ip4_urls(),
+            ip4_force_v4: true,
             ip6_urls: default_ip6_urls(),
+            ip6_force_v6: true,
             webhook: WebhookConfig::default(),
         }
     }
@@ -86,6 +95,8 @@ pub struct WebhookConfig {
     #[serde(default)]
     pub chat_id: String,
     #[serde(default)]
+    pub parse_mode: String,
+    #[serde(default)]
     pub title_template: String,
     #[serde(default)]
     pub body_template: String,
@@ -106,6 +117,7 @@ impl Default for WebhookConfig {
             headers: BTreeMap::new(),
             bot_token: String::new(),
             chat_id: String::new(),
+            parse_mode: String::new(),
             title_template: String::new(),
             body_template: String::new(),
             event_templates: BTreeMap::new(),
@@ -130,11 +142,12 @@ impl RecordType {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Deserialize, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum IpSource {
     Interface,
     Url,
+    Cmd,
 }
 
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
@@ -163,6 +176,10 @@ pub struct RecordConfig {
     #[serde(default)]
     pub device: String,
     #[serde(default)]
+    pub ip_cmd: String,
+    #[serde(default)]
+    pub ipv6_match: String,
+    #[serde(default)]
     pub fallback_to_url: bool,
     #[serde(default)]
     pub prefer_eui64: bool,
@@ -176,6 +193,10 @@ pub struct RecordConfig {
 
 fn default_log_level() -> String {
     "info".to_string()
+}
+
+fn default_timezone() -> String {
+    "UTC".to_string()
 }
 
 fn default_check_interval() -> u64 {
@@ -249,6 +270,7 @@ impl Config {
     }
 
     pub fn validate_global(&self) -> Result<(), String> {
+        crate::core::hmac::parse_timezone_offset(&self.global.timezone)?;
         if self.global.check_interval == 0 {
             return Err("global.check_interval must be > 0".to_string());
         }

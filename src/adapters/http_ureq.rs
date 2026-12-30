@@ -1,4 +1,6 @@
-use crate::core::traits::{HttpClient, HttpError, HttpMethod, HttpRequest, HttpResponse};
+use crate::core::traits::{
+    HttpClient, HttpError, HttpIpFamily, HttpMethod, HttpRequest, HttpResponse,
+};
 use rustls::pki_types::CertificateDer;
 use std::fs::File;
 use std::io::{BufReader, Read};
@@ -86,12 +88,19 @@ impl HttpClient for UreqHttpClient {
             self.default_timeout_sec
         });
 
+        let ip_family = match req.ip_family {
+            HttpIpFamily::Any => ureq::config::IpFamily::Any,
+            HttpIpFamily::V4Only => ureq::config::IpFamily::Ipv4Only,
+            HttpIpFamily::V6Only => ureq::config::IpFamily::Ipv6Only,
+        };
+
         let result = match req.method {
             HttpMethod::Get => {
                 let mut builder = self
                     .agent
                     .get(&req.url)
                     .config()
+                    .ip_family(ip_family)
                     .timeout_global(Some(timeout))
                     .build();
                 for (k, v) in &req.headers {
@@ -104,6 +113,7 @@ impl HttpClient for UreqHttpClient {
                     .agent
                     .delete(&req.url)
                     .config()
+                    .ip_family(ip_family)
                     .timeout_global(Some(timeout))
                     .build();
                 for (k, v) in &req.headers {
@@ -116,6 +126,7 @@ impl HttpClient for UreqHttpClient {
                     .agent
                     .post(&req.url)
                     .config()
+                    .ip_family(ip_family)
                     .timeout_global(Some(timeout))
                     .build();
                 for (k, v) in &req.headers {
@@ -128,6 +139,7 @@ impl HttpClient for UreqHttpClient {
                     .agent
                     .put(&req.url)
                     .config()
+                    .ip_family(ip_family)
                     .timeout_global(Some(timeout))
                     .build();
                 for (k, v) in &req.headers {

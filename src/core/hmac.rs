@@ -98,3 +98,83 @@ pub fn format_utc_iso8601(ts: u64) -> String {
     let (y, m, d, h, min, s) = unix_to_utc(ts);
     format!("{:04}-{:02}-{:02}T{:02}:{:02}:{:02}Z", y, m, d, h, min, s)
 }
+
+/// Parses a timezone string into `(offset_seconds, display_label)`.
+/// Supports `UTC` / `Z`, `±HH:MM`, `±HHMM`, `UTC±H`, `UTC±HH:MM`,
+/// and common fixed-offset names (`Asia/Shanghai`, `Asia/Hong_Kong`, `Asia/Taipei`,
+/// `Asia/Singapore`, `Asia/Tokyo`, `CST`).
+pub fn parse_timezone_offset(tz: &str) -> Result<(i64, String), String> {
+    let raw = tz.trim();
+    if raw.is_empty() || raw.eq_ignore_ascii_case("utc") || raw.eq_ignore_ascii_case("z") {
+        return Ok((0, "UTC".to_string()));
+    }
+    match raw.to_ascii_lowercase().as_str() {
+        "asia/shanghai" | "asia/chongqing" | "asia/hong_kong" | "asia/taipei"
+        | "asia/singapore" | "cst" => return Ok((8 * 3600, "+08:00".to_string())),
+        "asia/tokyo" | "asia/seoul" | "jst" => return Ok((9 * 3600, "+09:00".to_string())),
+        _ => {}
+    }
+
+    let s = raw
+        .strip_prefix("UTC")
+        .or_else(|| raw.strip_prefix("utc"))
+        .or_else(|| raw.strip_prefix("GMT"))
+        .or_else(|| raw.strip_prefix("gmt"))
+        .unwrap_or(raw);
+
+    let (sign, rest) = if let Some(r) = s.strip_prefix('+') {
+        (1i64, r)
+    } else if let Some(r) = s.strip_prefix('-') {
+        (-1i64, r)
+    } else {
+        return Err(format!(
+            "unsupported timezone '{}'; use UTC, Asia/Shanghai, +08:00, or UTC+8",
+            tz
+        ));
+    };
+
+    let (hours, mins) = if let Some((h, m)) = rest.split_once(':') {
+        let hv: i64 = h
+            .parse()
+            .map_err(|_| format!("invalid timezone hour in '{}'", tz))?;
+        let mv: i64 = m
+            .parse()
+            .map_err(|_| format!("invalid timezone minute in '{}'", tz))?;
+        (hv, mv)
+    } else if rest.len() == 4 && rest.chars().all(|c| c.is_ascii_digit()) {
+        let hv: i64 = rest[..2]
+            .parse()
+            .map_err(|_| format!("invalid timezone hour in '{}'", tz))?;
+        let mv: i64 = rest[2..]
+            .parse()
+            .map_err(|_| format!("invalid timezone minute in '{}'", tz))?;
+        (hv, mv)
+    } else {
+        let hv: i64 = rest
+            .parse()
+            .map_err(|_| format!("invalid timezone offset '{}'", tz))?;
+        (hv, 0)
+    };
+
+    if !(0..=14).contains(&hours) || !(0..60).contains(&mins) {
+        return Err(format!("timezone offset out of range: '{}'", tz));
+    }
+    let total = sign * (hours * 3600 + mins * 60);
+    let label = if total == 0 {
+        "UTC".to_string()
+    } else {
+        let sign_ch = if sign > 0 { '+' } else { '-' };
+        format!("{}{:02}:{:02}", sign_ch, hours, mins)
+    };
+    Ok((total, label))
+}
+
+pub fn format_timestamp_with_tz(ts: u64, tz: &str) -> String {
+    let (offset, label) = parse_timezone_offset(tz).unwrap_or((0, "UTC".to_string()));
+    let adjusted = (ts as i128 + offset as i128).max(0) as u64;
+    let (y, m, d, h, min, s) = unix_to_utc(adjusted);
+    format!(
+        "{:04}-{:02}-{:02} {:02}:{:02}:{:02} {}",
+        y, m, d, h, min, s, label
+    )
+}

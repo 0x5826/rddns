@@ -5,6 +5,7 @@
 轻量、零外部动态库依赖的纯静态 `musl` DDNS 守护进程（`rddnsd`），面向 OpenWrt、标准 Linux、Docker 及 NAS 环境，提供原生 Linux RTNETLINK 事件驱动、多级 A/B 兜底与面向外部控制台的双入口控制 API。
 
 - **控制面与集成 API 文档**：[`docs/API.md`](./docs/API.md)
+- **完整配置模板**：[`config.example.json`](./config.example.json)
 - **架构设计蓝图**：[`rddns_design.md`](./rddns_design.md)
 - **许可证原文**：[`LICENSE`](./LICENSE)
 
@@ -49,8 +50,8 @@ flowchart LR
 ## 快速使用
 
 ```bash
-# 启动守护进程
-rddnsd --config /var/run/rddns/config.json --socket /var/run/rddns/control.sock
+# 启动守护进程（可复制 config.example.json 修改后使用）
+rddnsd --config /var/run/rddns/config.json --socket /var/run/rddns/control.sock --timezone Asia/Shanghai
 
 # 通过内置 CLI 调用控制面 API
 rddnsd ctl get_health

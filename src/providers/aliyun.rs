@@ -1,6 +1,6 @@
 use crate::config::RecordConfig;
 use crate::core::hmac::{format_utc_iso8601, hmac_sha256_hex, percent_encode_rfc3986, sha256_hex};
-use crate::core::traits::{HttpMethod, HttpRequest};
+use crate::core::traits::{HttpIpFamily, HttpMethod, HttpRequest};
 use crate::providers::{
     DnsProvider, ProviderContext, ProviderError, SyncAction, SyncOutcome, normalize_domain,
     split_domain_by_zones, split_domain_with_explicit_zone,
@@ -218,6 +218,7 @@ fn aliyun_rpc<T: for<'de> Deserialize<'de>>(
         ],
         body: Some(Vec::new()),
         timeout_sec: ctx.http_timeout,
+        ip_family: HttpIpFamily::Any,
     };
 
     let resp = ctx

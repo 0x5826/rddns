@@ -1,6 +1,6 @@
 use crate::config::RecordConfig;
 use crate::core::hmac::percent_encode_rfc3986;
-use crate::core::traits::{HttpMethod, HttpRequest};
+use crate::core::traits::{HttpIpFamily, HttpMethod, HttpRequest};
 use crate::providers::{
     DnsProvider, ProviderContext, ProviderError, SyncAction, SyncOutcome, normalize_domain,
     split_domain_by_zones,
@@ -81,6 +81,7 @@ fn cf_request<T: for<'de> Deserialize<'de>>(
         headers: cf_headers(token, body.is_some()),
         body,
         timeout_sec: ctx.http_timeout,
+        ip_family: HttpIpFamily::Any,
     };
     let resp = ctx
         .http

@@ -168,6 +168,8 @@ fn make_cf_config(token: &str, proxied: bool) -> Config {
             record_type: RecordType::A,
             ip_source: IpSource::Interface,
             device: "pppoe-wan".to_string(),
+            ip_cmd: String::new(),
+            ipv6_match: String::new(),
             fallback_to_url: false,
             prefer_eui64: false,
             ttl: 300,
@@ -491,4 +493,57 @@ fn proxied_cloudflare_record_short_circuits_without_dns_match() {
     let reloaded = make_cf_config("cf_token_proxied", true);
     engine.reload(reloaded);
     assert_eq!(engine.next_wake_ms(60_000), 5_000);
+}
+
+#[test]
+fn same_tick_reuses_ip_probe_across_multiple_records() {
+    let mut cfg = make_cf_config("cf_token_shared", false);
+    cfg.global.ip4_urls = vec!["https://probe.example".to_string()];
+    cfg.records[0].id = "rec_a".to_string();
+    cfg.records[0].domain = "a.example.com".to_string();
+    cfg.records[0].ip_source = IpSource::Url;
+
+    let mut rec_b = cfg.records[0].clone();
+    rec_b.id = "rec_b".to_string();
+    rec_b.domain = "b.example.com".to_string();
+    cfg.records.push(rec_b);
+
+    let clock = Arc::new(FakeClock::new(1_700_000_000));
+    let net = Arc::new(FakeNet::with_ip("203.0.113.10"));
+    let dns = Arc::new(FakeDns::with_ip("203.0.113.10"));
+    let http = Arc::new(ScriptedHttp::new(|_| {
+        Ok(HttpResponse {
+            status: 200,
+            headers: vec![],
+            body: b"203.0.113.10\n".to_vec(),
+        })
+    }));
+    let notifier = Arc::new(CaptureNotifier::new());
+    let redactor = Arc::new(Redactor::default());
+    let logger = Arc::new(Logger::new(LogLevel::Error, Arc::clone(&redactor)));
+
+    let mut engine = Engine::new(
+        cfg,
+        http.clone(),
+        dns,
+        net,
+        clock,
+        notifier,
+        redactor,
+        logger,
+    );
+
+    // Both rec_a and rec_b share the same URL probe -> only 1 HTTP probe in the tick
+    engine.tick();
+    assert_eq!(http.call_count(), 1);
+    assert_eq!(engine.status().records["rec_a"].state, RecordState::Ok);
+    assert_eq!(engine.status().records["rec_b"].state, RecordState::Ok);
+}
+
+#[test]
+fn config_example_json_parses_and_validates() {
+    let cfg = Config::load_from_path(concat!(env!("CARGO_MANIFEST_DIR"), "/config.example.json"))
+        .expect("config.example.json must be valid");
+    assert_eq!(cfg.global.timezone, "Asia/Shanghai");
+    assert_eq!(cfg.records.len(), 4);
 }
