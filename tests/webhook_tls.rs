@@ -150,6 +150,51 @@ fn webhook_payload_builders_for_bark_telegram_and_custom() {
     );
 }
 
+fn read_http_request<R: Read>(reader: &mut R) -> Option<String> {
+    let mut data = Vec::new();
+    let mut buf = [0u8; 4096];
+    let mut header_end: Option<usize> = None;
+    let mut content_length: usize = 0;
+
+    while data.len() < 65536 {
+        let Ok(n) = reader.read(&mut buf) else {
+            break;
+        };
+        if n == 0 {
+            break;
+        }
+        data.extend_from_slice(&buf[..n]);
+
+        if header_end.is_none()
+            && let Some(pos) = data.windows(4).position(|w| w == b"\r\n\r\n")
+        {
+            let end = pos + 4;
+            header_end = Some(end);
+            let headers = String::from_utf8_lossy(&data[..pos]);
+            for line in headers.lines() {
+                if let Some((k, v)) = line.split_once(':')
+                    && k.trim().eq_ignore_ascii_case("content-length")
+                {
+                    content_length = v.trim().parse::<usize>().unwrap_or(0);
+                    break;
+                }
+            }
+        }
+
+        if let Some(end) = header_end
+            && data.len() >= end + content_length
+        {
+            break;
+        }
+    }
+
+    if data.is_empty() {
+        None
+    } else {
+        Some(String::from_utf8_lossy(&data).into_owned())
+    }
+}
+
 #[allow(deprecated)]
 fn start_self_signed_https_server(
     expected_requests: usize,
@@ -184,11 +229,7 @@ fn start_self_signed_https_server(
             let _ = tcp.set_read_timeout(Some(std::time::Duration::from_secs(3)));
             let conn = ServerConnection::new(Arc::clone(&server_cfg)).unwrap();
             let mut tls = StreamOwned::new(conn, tcp);
-            let mut buf = [0u8; 4096];
-            if let Ok(n) = tls.read(&mut buf)
-                && n > 0
-            {
-                let req_str = String::from_utf8_lossy(&buf[..n]).into_owned();
+            if let Some(req_str) = read_http_request(&mut tls) {
                 captured_bg.lock().unwrap().push(req_str);
                 let resp = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok";
                 let _ = tls.write_all(resp.as_bytes());
