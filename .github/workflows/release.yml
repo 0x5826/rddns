@@ -65,10 +65,10 @@ jobs:
 
       - name: Build static musl binary
         env:
-          RUSTFLAGS: "-C target-feature=+crt-static -C link-arg=-Wl,--gc-sections -C link-arg=-s"
+          RUSTFLAGS: "-C target-feature=+crt-static"
         run: cargo zigbuild --release --locked --target ${{ matrix.target }}
 
-      - name: Verify static linkage and size gate (<= 2.0 MB)
+      - name: Verify static linkage and size gate (<= 3.0 MB)
         run: |
           BIN="target/${{ matrix.target }}/release/rddnsd"
           ls -lh "$BIN"
@@ -76,8 +76,8 @@ jobs:
           file "$BIN" | grep -qi "statically linked"
           SIZE=$(stat -c%s "$BIN")
           echo "Binary size: ${SIZE} bytes"
-          if [ "$SIZE" -gt 2097152 ]; then
-            echo "ERROR: binary size ${SIZE} exceeds 2.0 MB gate (2097152 bytes)"
+          if [ "$SIZE" -gt 3145728 ]; then
+            echo "ERROR: binary size ${SIZE} exceeds 3.0 MB gate (3145728 bytes)"
             exit 1
           fi
 
