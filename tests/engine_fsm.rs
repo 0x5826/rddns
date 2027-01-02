@@ -164,21 +164,16 @@ fn make_cf_config(token: &str, proxied: bool) -> Config {
             enabled: true,
             provider: "cloudflare".to_string(),
             domain: "home.example.com".to_string(),
-            zone: String::new(),
             record_type: RecordType::A,
             ip_source: IpSource::Interface,
             device: "pppoe-wan".to_string(),
-            ip_cmd: String::new(),
-            ipv6_match: String::new(),
-            fallback_to_url: false,
-            prefer_eui64: false,
-            ttl: 300,
             proxied,
             credentials: Credentials {
                 token: token.to_string(),
                 zone_id: "zone123".to_string(),
                 ..Credentials::default()
             },
+            ..RecordConfig::default()
         }],
     }
 }
@@ -887,4 +882,254 @@ fn provider_verify_cooldown_default_and_zero_disable() {
     clock.advance_sec(601);
     engine.tick();
     assert_eq!(http.call_count(), 2);
+}
+
+#[test]
+fn probe_http_isolated_and_post_update_hook_runs_with_override_and_none() {
+    use rddns::core::engine::dns_lookup_domain;
+    use rddns::core::hook::run_hook_command;
+    use rddns::core::traits::{HookEvent, HookRunner};
+
+    assert_eq!(
+        dns_lookup_domain("*.home.example.com"),
+        "_rddns-wildcard.home.example.com"
+    );
+    assert_eq!(dns_lookup_domain("home.example.com"), "home.example.com");
+
+    struct CaptureHooks(Mutex<Vec<HookEvent>>);
+    impl HookRunner for CaptureHooks {
+        fn trigger(&self, event: HookEvent) {
+            self.0.lock().unwrap().push(event);
+        }
+    }
+
+    let mut cfg = make_cf_config("cf_hook_tok", false);
+    cfg.global.ip4_urls = vec!["https://probe.direct.example".to_string()];
+    cfg.global.on_updated_cmd = "echo global-hook".to_string();
+    cfg.records[0].ip_source = IpSource::Url;
+
+    let mut rec_disabled_hook = cfg.records[0].clone();
+    rec_disabled_hook.id = "home_v4_nohook".to_string();
+    rec_disabled_hook.domain = "nohook.example.com".to_string();
+    rec_disabled_hook.on_updated_cmd = "none".to_string();
+    cfg.records.push(rec_disabled_hook);
+
+    let clock = Arc::new(FakeClock::new(1_700_000_000));
+    let net = Arc::new(FakeNet::with_ip("203.0.113.20"));
+    let dns = Arc::new(FakeDns::with_ip("203.0.113.10"));
+    let api_http = Arc::new(ScriptedHttp::new(cf_ok_handler));
+    let probe_http = Arc::new(ScriptedHttp::new(|_| {
+        Ok(HttpResponse {
+            status: 200,
+            headers: vec![],
+            body: b"203.0.113.20\n".to_vec(),
+        })
+    }));
+    let notifier = Arc::new(CaptureNotifier::new());
+    let hooks = Arc::new(CaptureHooks(Mutex::new(Vec::new())));
+    let redactor = Arc::new(Redactor::default());
+    let logger = Arc::new(Logger::new(LogLevel::Error, Arc::clone(&redactor)));
+
+    let mut engine = Engine::new(
+        cfg,
+        api_http.clone(),
+        dns,
+        net,
+        clock,
+        notifier,
+        redactor,
+        logger,
+    );
+    engine.set_probe_http(probe_http.clone());
+    engine.set_hook_runner(hooks.clone());
+
+    engine.tick();
+    // IP probe went exclusively through probe_http (cached across both records -> 1 call)
+    assert_eq!(probe_http.call_count(), 1);
+    // DNS provider writes went exclusively through api_http
+    assert_eq!(api_http.call_count(), 4);
+
+    // Only home_v4 triggered the hook; home_v4_nohook opted out with "none"
+    let fired = hooks.0.lock().unwrap();
+    assert_eq!(fired.len(), 1);
+    assert_eq!(fired[0].record_id, "home_v4");
+    assert_eq!(fired[0].command, "echo global-hook");
+    assert_eq!(fired[0].new_ip, "203.0.113.20");
+
+    // Verify real shell hook receives structured RDDNS_* env vars
+    let real_ev = HookEvent {
+        command: "printf '%s|%s|%s' \"$RDDNS_DOMAIN\" \"$RDDNS_RECORD_TYPE\" \"$RDDNS_NEW_IP\""
+            .to_string(),
+        timeout_sec: 3,
+        record_id: "home_v4".to_string(),
+        provider: "cloudflare".to_string(),
+        domain: "home.example.com".to_string(),
+        record_type: "A".to_string(),
+        old_ip: "203.0.113.10".to_string(),
+        new_ip: "203.0.113.20".to_string(),
+        timestamp: 1_700_000_000,
+    };
+    let out = run_hook_command(&real_ev).unwrap();
+    assert_eq!(out.output, "home.example.com|A|203.0.113.20");
+}
+
+#[test]
+fn backoff_notify_threshold_zero_disables_backoff_alert() {
+    let mut cfg = make_cf_config("cf_thresh", false);
+    cfg.global.backoff_notify_threshold = 0;
+
+    let clock = Arc::new(FakeClock::new(1_700_000_000));
+    let net = Arc::new(FakeNet::with_ip("203.0.113.20"));
+    let dns = Arc::new(FakeDns::with_ip("203.0.113.10"));
+    let http = Arc::new(ScriptedHttp::new(|_| {
+        Ok(HttpResponse {
+            status: 503,
+            headers: vec![],
+            body: br#"{"success":false,"errors":[{"code":5000,"message":"temp"}]}"#.to_vec(),
+        })
+    }));
+    let notifier = Arc::new(CaptureNotifier::new());
+    let redactor = Arc::new(Redactor::default());
+    let logger = Arc::new(Logger::new(LogLevel::Error, Arc::clone(&redactor)));
+
+    let mut engine = Engine::new(
+        cfg,
+        http,
+        dns,
+        net,
+        clock.clone(),
+        notifier.clone(),
+        redactor,
+        logger,
+    );
+    for _ in 0..4 {
+        engine.tick();
+        clock.advance_sec(400);
+    }
+    assert!(
+        notifier.take().is_empty(),
+        "threshold=0 must suppress BackoffReached"
+    );
+}
+
+#[test]
+fn config_validation_covers_neighbor_prefix_and_webhook_events() {
+    // Valid neighbor AAAA config
+    assert!(
+        Config::from_json_str(
+            r#"{
+                "global": {
+                    "probe_bind_device": "pppoe-wan",
+                    "probe_so_mark": 255,
+                    "backoff_notify_threshold": 5,
+                    "webhook": {
+                        "enabled": true,
+                        "type": "bark",
+                        "url": "https://api.day.app/test",
+                        "events": ["ip_updated", "halted"],
+                        "batch_window_sec": 10
+                    }
+                },
+                "records": [
+                    {
+                        "id": "nas_neigh",
+                        "enabled": true,
+                        "provider": "cloudflare",
+                        "domain": "nas.example.com",
+                        "record_type": "AAAA",
+                        "ip_source": "neighbor",
+                        "device": "br-lan",
+                        "neighbor_mac": "aa:bb:cc:dd:ee:ff",
+                        "credentials": {"token": "tok"}
+                    },
+                    {
+                        "id": "pve_prefix",
+                        "enabled": true,
+                        "provider": "cloudflare",
+                        "domain": "*.pve.example.com",
+                        "record_type": "AAAA",
+                        "ip_source": "ipv6_prefix",
+                        "device": "br-lan",
+                        "ipv6_suffix": "eui64:00:11:22:33:44:55",
+                        "ipv6_prefix_len": 64,
+                        "credentials": {"token": "tok"}
+                    }
+                ]
+            }"#
+        )
+        .is_ok()
+    );
+
+    // Neighbor with record_type A must fail
+    let err = Config::from_json_str(
+        r#"{
+            "records": [{
+                "id": "bad_neigh",
+                "enabled": true,
+                "provider": "cloudflare",
+                "domain": "nas.example.com",
+                "record_type": "A",
+                "ip_source": "neighbor",
+                "neighbor_mac": "aa:bb:cc:dd:ee:ff",
+                "credentials": {"token": "tok"}
+            }]
+        }"#,
+    )
+    .unwrap_err();
+    assert!(err.contains("AAAA"));
+
+    // Invalid webhook event name must fail
+    let err2 = Config::from_json_str(
+        r#"{
+            "global": {
+                "webhook": {
+                    "enabled": true,
+                    "type": "bark",
+                    "url": "https://api.day.app/test",
+                    "events": ["unknown_event"]
+                }
+            }
+        }"#,
+    )
+    .unwrap_err();
+    assert!(err2.contains("unknown_event"));
+}
+
+#[test]
+fn dedicated_log_file_redacts_and_truncates_by_size() {
+    let secret = "super_secret_log_tok_999";
+    let redactor = Arc::new(Redactor::new(vec![secret.to_string()]));
+    let logger = Logger::new(LogLevel::Info, redactor);
+    let log_path = std::env::temp_dir().join(format!("rddns_log_test_{}.log", std::process::id()));
+    let _ = std::fs::remove_file(&log_path);
+
+    logger.configure_file(log_path.to_str().unwrap(), 16, "Asia/Shanghai");
+    logger.info(&format!("token={} updated", secret));
+    for i in 0..300 {
+        logger.info(&format!(
+            "line-{:03} padding-xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
+            i
+        ));
+    }
+
+    let content = std::fs::read_to_string(&log_path).unwrap();
+    let _ = std::fs::remove_file(&log_path);
+
+    assert!(
+        !content.contains(secret),
+        "secret must be redacted in log file"
+    );
+    assert!(
+        content.contains("+08:00 [INFO]"),
+        "must include local timezone timestamp"
+    );
+    assert!(
+        content.contains("line-299"),
+        "latest line must be retained after truncation"
+    );
+    assert!(
+        content.len() <= 16 * 1024,
+        "log file size {} must stay within max_bytes",
+        content.len()
+    );
 }

@@ -1,12 +1,15 @@
 {
   "global": {
     "log_level": "info",
+    "log_file": "",
+    "log_max_kb": 512,
     "timezone": "Asia/Shanghai",
     "check_interval": 600,
     "debounce_sec": 5,
     "http_timeout": 15,
     "dns_timeout": 3,
     "max_backoff": 3600,
+    "backoff_notify_threshold": 3,
     "provider_verify_cooldown_sec": 1800,
     "ca_file": "",
     "dns_servers": [],
@@ -22,6 +25,10 @@
       "https://speed.neu6.edu.cn/getIP.php"
     ],
     "ip6_force_v6": true,
+    "probe_bind_device": "",
+    "probe_so_mark": 0,
+    "on_updated_cmd": "",
+    "hook_timeout": 30,
     "webhook": {
       "enabled": false,
       "type": "telegram",
@@ -36,6 +43,8 @@
       "parse_mode": "HTML",
       "title_template": "",
       "body_template": "",
+      "events": [],
+      "batch_window_sec": 10,
       "event_templates": {
         "ip_updated": {
           "title": "",

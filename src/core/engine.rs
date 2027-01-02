@@ -2,7 +2,8 @@ use crate::config::{Config, IpSource, RecordConfig, RecordType};
 use crate::core::ip::detect_record_ip_with_options;
 use crate::core::redact::{Logger, Redactor};
 use crate::core::traits::{
-    Clock, DnsResolver, HttpClient, NetEvent, NetMonitor, Notifier, NotifyEvent, NotifyEventKind,
+    Clock, DnsResolver, HookEvent, HookRunner, HttpClient, NetEvent, NetMonitor, NoopHookRunner,
+    Notifier, NotifyEvent, NotifyEventKind,
 };
 use crate::providers::{ProviderContext, SyncAction, get_provider};
 use serde::Serialize;
@@ -11,9 +12,33 @@ use std::net::IpAddr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-type TickIpCacheKey = (IpSource, String, String, RecordType, bool, String, bool);
+type TickIpCacheKey = (
+    IpSource,
+    String,
+    String,
+    String,
+    String,
+    u8,
+    RecordType,
+    bool,
+    String,
+    bool,
+);
 type TickIpCache = HashMap<TickIpCacheKey, (u64, IpAddr, String)>;
 const PROBE_CACHE_TTL_MS: u64 = 2_000;
+
+/// Returns the domain name used for recursive UDP DNS lookup.
+/// For wildcard records (`*.example.com`), queries a synthetic non-existent label
+/// (`_rddns-wildcard.example.com`) so RFC 4592 wildcard synthesis returns the live target IP.
+pub fn dns_lookup_domain(domain: &str) -> String {
+    let trimmed = domain.trim().trim_end_matches('.');
+    if let Some(rest) = trimmed.strip_prefix("*.")
+        && !rest.is_empty()
+    {
+        return format!("_rddns-wildcard.{}", rest);
+    }
+    trimmed.to_string()
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -147,10 +172,12 @@ pub struct Engine {
     records: BTreeMap<String, RecordRuntime>,
     started_mono_ms: u64,
     http: Arc<dyn HttpClient>,
+    probe_http: Arc<dyn HttpClient>,
     dns: Arc<dyn DnsResolver>,
     net: Arc<dyn NetMonitor>,
     clock: Arc<dyn Clock>,
     notifier: Arc<dyn Notifier>,
+    hook_runner: Arc<dyn HookRunner>,
     redactor: Arc<Redactor>,
     logger: Arc<Logger>,
     last_good_ip4_url: AtomicUsize,
@@ -176,15 +203,18 @@ impl Engine {
         for rec in &config.records {
             records.insert(rec.id.clone(), RecordRuntime::new(rec.clone(), now_mono));
         }
+        let probe_http = Arc::clone(&http);
         Self {
             config,
             records,
             started_mono_ms: now_mono,
             http,
+            probe_http,
             dns,
             net,
             clock,
             notifier,
+            hook_runner: Arc::new(NoopHookRunner),
             redactor,
             logger,
             last_good_ip4_url: AtomicUsize::new(0),
@@ -195,6 +225,14 @@ impl Engine {
 
     pub fn set_notifier(&mut self, notifier: Arc<dyn Notifier>) {
         self.notifier = notifier;
+    }
+
+    pub fn set_hook_runner(&mut self, hook_runner: Arc<dyn HookRunner>) {
+        self.hook_runner = hook_runner;
+    }
+
+    pub fn set_probe_http(&mut self, probe_http: Arc<dyn HttpClient>) {
+        self.probe_http = probe_http;
     }
 
     pub fn set_clients(&mut self, http: Arc<dyn HttpClient>, dns: Arc<dyn DnsResolver>) {
@@ -278,7 +316,14 @@ impl Engine {
                 if !rt.cfg.enabled || rt.state == RecordState::Halted {
                     continue;
                 }
-                if rt.cfg.ip_source == IpSource::Interface && rt.cfg.device == ev.device {
+                let matched = match rt.cfg.ip_source {
+                    IpSource::Interface | IpSource::Ipv6Prefix => rt.cfg.device == ev.device,
+                    IpSource::Neighbor => {
+                        rt.cfg.device.trim().is_empty() || rt.cfg.device == ev.device
+                    }
+                    IpSource::Url | IpSource::Cmd => false,
+                };
+                if matched {
                     let first = *rt.debounce_first_ms.get_or_insert(now_mono);
                     let cap_until = first.saturating_add(max_defer_ms);
                     let desired = now_mono.saturating_add(debounce_ms).min(cap_until);
@@ -496,6 +541,9 @@ impl Engine {
             cfg.ip_source,
             cfg.device.clone(),
             cfg.ip_cmd.clone(),
+            cfg.neighbor_mac.clone(),
+            cfg.ipv6_suffix.clone(),
+            cfg.ipv6_prefix_len,
             cfg.record_type,
             cfg.prefer_eui64,
             cfg.ipv6_match.clone(),
@@ -525,7 +573,7 @@ impl Engine {
                 self.config.global.ip6_force_v6,
                 self.config.global.http_timeout,
                 self.net.as_ref(),
-                self.http.as_ref(),
+                self.probe_http.as_ref(),
                 Some(sticky),
             ) {
                 Ok(res) => {
@@ -564,7 +612,8 @@ impl Engine {
                 .unwrap_or(false);
 
         // Resolve current DNS record (best-effort when proxied or record may not exist yet).
-        let resolved_ips = match self.dns.resolve(&cfg.domain, cfg.record_type) {
+        let lookup_name = dns_lookup_domain(&cfg.domain);
+        let resolved_ips = match self.dns.resolve(&lookup_name, cfg.record_type) {
             Ok(ips) => {
                 let ips_match = ips.contains(&detected_ip);
                 if let Some(rt) = self.records.get_mut(id) {
@@ -693,6 +742,8 @@ impl Engine {
 
         let cfg = rt.cfg.clone();
         if changed {
+            let old_ip_str = old_ip.unwrap_or_default();
+            let new_ip_str = ip.to_string();
             self.notifier.notify(NotifyEvent {
                 event: NotifyEventKind::IpUpdated,
                 timestamp: now_unix,
@@ -701,11 +752,33 @@ impl Engine {
                 domain: cfg.domain.clone(),
                 record_type: cfg.record_type.as_str().to_string(),
                 state: RecordState::Ok.as_str().to_string(),
-                old_ip: old_ip.unwrap_or_default(),
-                new_ip: ip.to_string(),
+                old_ip: old_ip_str.clone(),
+                new_ip: new_ip_str.clone(),
                 consecutive_failures: 0,
                 error: String::new(),
             });
+
+            let rec_cmd = cfg.on_updated_cmd.trim();
+            let effective_hook = if rec_cmd.eq_ignore_ascii_case("none") {
+                ""
+            } else if !rec_cmd.is_empty() {
+                rec_cmd
+            } else {
+                self.config.global.on_updated_cmd.trim()
+            };
+            if !effective_hook.is_empty() {
+                self.hook_runner.trigger(HookEvent {
+                    command: effective_hook.to_string(),
+                    timeout_sec: self.config.global.hook_timeout,
+                    record_id: cfg.id.clone(),
+                    provider: cfg.provider.clone(),
+                    domain: cfg.domain.clone(),
+                    record_type: cfg.record_type.as_str().to_string(),
+                    old_ip: old_ip_str,
+                    new_ip: new_ip_str,
+                    timestamp: now_unix,
+                });
+            }
         }
         if was_degraded {
             self.notifier.notify(NotifyEvent {
@@ -755,7 +828,8 @@ impl Engine {
             id, rt.consecutive_failures, delay_sec, safe_err
         ));
 
-        if rt.consecutive_failures >= 3 && !rt.backoff_notified {
+        let threshold = self.config.global.backoff_notify_threshold;
+        if threshold > 0 && rt.consecutive_failures >= threshold && !rt.backoff_notified {
             rt.backoff_notified = true;
             let cfg = rt.cfg.clone();
             let failures = rt.consecutive_failures;
@@ -841,7 +915,7 @@ impl Engine {
             self.config.global.ip6_force_v6,
             self.config.global.http_timeout,
             self.net.as_ref(),
-            self.http.as_ref(),
+            self.probe_http.as_ref(),
             Some(sticky),
         );
         let ms0 = self.clock.now_mono_ms().saturating_sub(t0);
@@ -869,7 +943,8 @@ impl Engine {
 
         // Step 2: dns_resolve
         let t1 = self.clock.now_mono_ms();
-        let dns_res = self.dns.resolve(&cfg.domain, cfg.record_type);
+        let lookup_name = dns_lookup_domain(&cfg.domain);
+        let dns_res = self.dns.resolve(&lookup_name, cfg.record_type);
         let ms1 = self.clock.now_mono_ms().saturating_sub(t1);
         match dns_res {
             Ok(ips) => {

@@ -6,10 +6,11 @@ use crate::core::traits::{
 };
 use serde::Serialize;
 use serde_json::json;
+use std::collections::BTreeMap;
 use std::sync::Arc;
-use std::sync::mpsc::{self, SyncSender};
+use std::sync::mpsc::{self, RecvTimeoutError, SyncSender};
 use std::thread;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 pub const WEBHOOK_VARIABLES: &[&str] = &[
     "event",
@@ -26,6 +27,17 @@ pub const WEBHOOK_VARIABLES: &[&str] = &[
     "time_utc",
     "time_local",
 ];
+
+/// Returns true if `kind` is enabled in `cfg.events` (empty list allows all events for compatibility).
+pub fn webhook_event_allowed(cfg: &WebhookConfig, kind: NotifyEventKind) -> bool {
+    if cfg.events.is_empty() {
+        return true;
+    }
+    let want = kind.as_str();
+    cfg.events
+        .iter()
+        .any(|e| e.trim().eq_ignore_ascii_case(want))
+}
 
 fn parse_method(method: &str) -> HttpMethod {
     match method.trim().to_ascii_uppercase().as_str() {
@@ -496,6 +508,226 @@ pub fn run_test_notify_with_tz(
     })
 }
 
+fn default_batch_summary(events: &[NotifyEvent], timezone: &str) -> (String, String) {
+    let first = &events[0];
+    let last_ts = events
+        .iter()
+        .map(|e| e.timestamp)
+        .max()
+        .unwrap_or(first.timestamp);
+    let time_str = format_timestamp_with_tz(last_ts, timezone);
+    let base_title = match first.event {
+        NotifyEventKind::IpUpdated => "RDDNS 更新成功",
+        NotifyEventKind::BackoffReached => "RDDNS 同步异常",
+        NotifyEventKind::Halted => "RDDNS 已熔断",
+        NotifyEventKind::Recovered => "RDDNS 已恢复",
+    };
+    let title = format!("{} ({}条)", base_title, events.len());
+    let mut lines = Vec::with_capacity(events.len() + 1);
+    for ev in events {
+        let line = match ev.event {
+            NotifyEventKind::IpUpdated => {
+                let old = if ev.old_ip.is_empty() {
+                    "无"
+                } else {
+                    &ev.old_ip
+                };
+                format!(
+                    "- {} [{}] ({}): {} -> {}",
+                    ev.domain, ev.record_type, ev.provider, old, ev.new_ip
+                )
+            }
+            NotifyEventKind::BackoffReached => format!(
+                "- {} [{}] ({}): 连续失败 {} 次 ({})",
+                ev.domain, ev.record_type, ev.provider, ev.consecutive_failures, ev.error
+            ),
+            NotifyEventKind::Halted => format!(
+                "- {} [{}] ({}): 已熔断 ({})",
+                ev.domain, ev.record_type, ev.provider, ev.error
+            ),
+            NotifyEventKind::Recovered => format!(
+                "- {} [{}] ({}): 已恢复 ({})",
+                ev.domain, ev.record_type, ev.provider, ev.new_ip
+            ),
+        };
+        lines.push(line);
+    }
+    lines.push(format!("更新时间：{}", time_str));
+    (title, lines.join("\n"))
+}
+
+fn default_batch_telegram_html(events: &[NotifyEvent], timezone: &str) -> String {
+    let first = &events[0];
+    let last_ts = events
+        .iter()
+        .map(|e| e.timestamp)
+        .max()
+        .unwrap_or(first.timestamp);
+    let time_str = format_timestamp_with_tz(last_ts, timezone);
+    let base_title = match first.event {
+        NotifyEventKind::IpUpdated => "RDDNS 更新成功",
+        NotifyEventKind::BackoffReached => "RDDNS 同步异常",
+        NotifyEventKind::Halted => "RDDNS 已熔断",
+        NotifyEventKind::Recovered => "RDDNS 已恢复",
+    };
+    let mut lines = Vec::with_capacity(events.len() + 2);
+    lines.push(format!("<b>{}（{}条）</b>\n", base_title, events.len()));
+    for ev in events {
+        let domain = escape_html(&ev.domain);
+        let rtype = escape_html(&ev.record_type);
+        let provider = escape_html(&ev.provider);
+        let line = match ev.event {
+            NotifyEventKind::IpUpdated => {
+                let old = if ev.old_ip.is_empty() {
+                    "无".to_string()
+                } else {
+                    format!("<code>{}</code>", escape_html(&ev.old_ip))
+                };
+                format!(
+                    "- <code>{}</code> [<code>{}</code>] ({}): {} -> <code>{}</code>",
+                    domain,
+                    rtype,
+                    provider,
+                    old,
+                    escape_html(&ev.new_ip)
+                )
+            }
+            NotifyEventKind::BackoffReached => format!(
+                "- <code>{}</code> [<code>{}</code>] ({}): 连续失败 <b>{} 次</b> (<code>{}</code>)",
+                domain,
+                rtype,
+                provider,
+                ev.consecutive_failures,
+                escape_html(&ev.error)
+            ),
+            NotifyEventKind::Halted => format!(
+                "- <code>{}</code> [<code>{}</code>] ({}): 已熔断 (<code>{}</code>)",
+                domain,
+                rtype,
+                provider,
+                escape_html(&ev.error)
+            ),
+            NotifyEventKind::Recovered => format!(
+                "- <code>{}</code> [<code>{}</code>] ({}): 已恢复 <code>{}</code>",
+                domain,
+                rtype,
+                provider,
+                escape_html(&ev.new_ip)
+            ),
+        };
+        lines.push(line);
+    }
+    lines.push(format!("\n更新时间：<code>{}</code>", time_str));
+    lines.join("\n")
+}
+
+/// Builds a single HTTP request for one or more events of the same kind.
+/// When `events.len() == 1`, delegates directly to `build_webhook_request_with_tz`.
+pub fn build_batch_webhook_request_with_tz(
+    cfg: &WebhookConfig,
+    events: &[NotifyEvent],
+    timezone: &str,
+) -> Result<HttpRequest, String> {
+    if events.is_empty() {
+        return Err("empty notification batch".to_string());
+    }
+    if events.len() == 1 {
+        return build_webhook_request_with_tz(cfg, &events[0], timezone);
+    }
+
+    let kind = cfg.kind.trim().to_ascii_lowercase();
+    let mut headers: Vec<(String, String)> = vec![
+        ("User-Agent".to_string(), "rddns/1.0".to_string()),
+        ("Content-Type".to_string(), "application/json".to_string()),
+    ];
+    for (k, v) in &cfg.headers {
+        if let Some(pos) = headers
+            .iter()
+            .position(|(ek, _)| ek.eq_ignore_ascii_case(k))
+        {
+            headers[pos] = (k.clone(), v.clone());
+        } else {
+            headers.push((k.clone(), v.clone()));
+        }
+    }
+
+    let (method, url, body) = match kind.as_str() {
+        "bark" => {
+            if cfg.url.trim().is_empty() {
+                return Err("bark webhook requires url".to_string());
+            }
+            let (title, body_text) = default_batch_summary(events, timezone);
+            let payload = json!({
+                "title": title,
+                "body": body_text,
+                "group": "rddns",
+            });
+            let bytes = serde_json::to_vec(&payload)
+                .map_err(|e| format!("failed to serialize bark batch payload: {}", e))?;
+            (HttpMethod::Post, cfg.url.clone(), Some(bytes))
+        }
+        "telegram" => {
+            if cfg.chat_id.trim().is_empty() {
+                return Err("telegram webhook requires chat_id".to_string());
+            }
+            let url = resolve_telegram_url(&cfg.url, &cfg.bot_token)?;
+            let (text, parse_mode) = if cfg.parse_mode.trim().is_empty()
+                || cfg.parse_mode.eq_ignore_ascii_case("html")
+            {
+                (
+                    default_batch_telegram_html(events, timezone),
+                    Some("HTML".to_string()),
+                )
+            } else {
+                let (title, body_text) = default_batch_summary(events, timezone);
+                (
+                    format!("{}\n{}", title, body_text),
+                    Some(cfg.parse_mode.trim().to_string()),
+                )
+            };
+            let mut payload = json!({
+                "chat_id": cfg.chat_id,
+                "text": text,
+            });
+            if let Some(pm) = parse_mode {
+                payload["parse_mode"] = json!(pm);
+            }
+            let bytes = serde_json::to_vec(&payload)
+                .map_err(|e| format!("failed to serialize telegram batch payload: {}", e))?;
+            (HttpMethod::Post, url, Some(bytes))
+        }
+        _ => {
+            if cfg.url.trim().is_empty() {
+                return Err("custom webhook requires url".to_string());
+            }
+            let method = parse_method(&cfg.method);
+            let payload = json!({
+                "batch": true,
+                "event": events[0].event.as_str(),
+                "count": events.len(),
+                "events": events,
+            });
+            let bytes = serde_json::to_vec(&payload)
+                .map_err(|e| format!("failed to serialize custom batch payload: {}", e))?;
+            let body = if method == HttpMethod::Get {
+                None
+            } else {
+                Some(bytes)
+            };
+            (method, cfg.url.clone(), body)
+        }
+    };
+
+    Ok(HttpRequest {
+        method,
+        url,
+        headers,
+        body,
+        timeout_sec: cfg.timeout.max(1),
+        ip_family: HttpIpFamily::Any,
+    })
+}
+
 pub fn send_webhook_sync(
     http: &dyn HttpClient,
     cfg: &WebhookConfig,
@@ -519,6 +751,81 @@ pub fn send_webhook_sync_with_tz(
     }
 }
 
+pub fn send_webhook_batch_with_tz(
+    http: &dyn HttpClient,
+    cfg: &WebhookConfig,
+    events: &[NotifyEvent],
+    timezone: &str,
+) -> Result<u16, String> {
+    let req = build_batch_webhook_request_with_tz(cfg, events, timezone)?;
+    let resp = http.execute(&req).map_err(|e| e.to_string())?;
+    if (200..300).contains(&resp.status) {
+        Ok(resp.status)
+    } else {
+        Err(format!("webhook HTTP {}", resp.status))
+    }
+}
+
+fn deliver_batch_with_retries(
+    http: &dyn HttpClient,
+    cfg: &WebhookConfig,
+    timezone: &str,
+    events: &[NotifyEvent],
+    logger: &Logger,
+) {
+    if events.is_empty() {
+        return;
+    }
+    let delays = [0u64, 1, 3];
+    let ev_name = events[0].event.as_str();
+    let label = if events.len() == 1 {
+        format!("record {}", events[0].record_id)
+    } else {
+        format!("batch({} records)", events.len())
+    };
+    for (attempt, &delay_sec) in delays.iter().enumerate() {
+        if delay_sec > 0 {
+            thread::sleep(Duration::from_secs(delay_sec));
+        }
+        match send_webhook_batch_with_tz(http, cfg, events, timezone) {
+            Ok(status) => {
+                logger.debug(&format!(
+                    "webhook delivered ({}) for {} HTTP {} (attempt {})",
+                    ev_name,
+                    label,
+                    status,
+                    attempt + 1
+                ));
+                break;
+            }
+            Err(e) => {
+                if attempt + 1 == delays.len() {
+                    logger.warn(&format!(
+                        "webhook delivery failed after {} attempts ({}) for {}: {}",
+                        delays.len(),
+                        ev_name,
+                        label,
+                        e
+                    ));
+                }
+            }
+        }
+    }
+}
+
+fn flush_pending_batches(
+    pending: &mut BTreeMap<&'static str, Vec<NotifyEvent>>,
+    http: &dyn HttpClient,
+    cfg: &WebhookConfig,
+    timezone: &str,
+    logger: &Logger,
+) {
+    let groups: Vec<Vec<NotifyEvent>> = std::mem::take(pending).into_values().collect();
+    for group in groups {
+        deliver_batch_with_retries(http, cfg, timezone, &group, logger);
+    }
+}
+
 pub struct WebhookNotifier {
     tx: SyncSender<NotifyEvent>,
 }
@@ -533,38 +840,72 @@ impl WebhookNotifier {
         let (tx, rx) = mpsc::sync_channel::<NotifyEvent>(64);
         thread::Builder::new()
             .name("rddns-webhook".to_string())
+            .stack_size(256 * 1024)
             .spawn(move || {
-                while let Ok(ev) = rx.recv() {
-                    if !cfg.enabled {
-                        continue;
-                    }
-                    let delays = [0u64, 1, 3];
-                    for (attempt, &delay_sec) in delays.iter().enumerate() {
-                        if delay_sec > 0 {
-                            thread::sleep(std::time::Duration::from_secs(delay_sec));
+                let window_sec = cfg.batch_window_sec;
+                let mut pending: BTreeMap<&'static str, Vec<NotifyEvent>> = BTreeMap::new();
+                let mut deadline: Option<Instant> = None;
+
+                loop {
+                    let recv_res = match deadline {
+                        Some(dl) => {
+                            let wait = dl.saturating_duration_since(Instant::now());
+                            rx.recv_timeout(wait)
                         }
-                        match send_webhook_sync_with_tz(http.as_ref(), &cfg, &ev, &timezone) {
-                            Ok(status) => {
-                                logger.debug(&format!(
-                                    "webhook delivered ({}) for record {} HTTP {} (attempt {})",
-                                    ev.event.as_str(),
-                                    ev.record_id,
-                                    status,
-                                    attempt + 1
-                                ));
-                                break;
+                        None => rx.recv().map_err(|_| RecvTimeoutError::Disconnected),
+                    };
+
+                    match recv_res {
+                        Ok(ev) => {
+                            if !cfg.enabled || !webhook_event_allowed(&cfg, ev.event) {
+                                continue;
                             }
-                            Err(e) => {
-                                if attempt + 1 == delays.len() {
-                                    logger.warn(&format!(
-                                        "webhook delivery failed after {} attempts ({}) for record {}: {}",
-                                        delays.len(),
-                                        ev.event.as_str(),
-                                        ev.record_id,
-                                        e
-                                    ));
+                            if window_sec == 0 {
+                                deliver_batch_with_retries(
+                                    http.as_ref(),
+                                    &cfg,
+                                    &timezone,
+                                    &[ev],
+                                    &logger,
+                                );
+                            } else {
+                                pending.entry(ev.event.as_str()).or_default().push(ev);
+                                if deadline.is_none() {
+                                    deadline =
+                                        Some(Instant::now() + Duration::from_secs(window_sec));
+                                }
+                                let total: usize = pending.values().map(Vec::len).sum();
+                                if total >= 16 {
+                                    flush_pending_batches(
+                                        &mut pending,
+                                        http.as_ref(),
+                                        &cfg,
+                                        &timezone,
+                                        &logger,
+                                    );
+                                    deadline = None;
                                 }
                             }
+                        }
+                        Err(RecvTimeoutError::Timeout) => {
+                            flush_pending_batches(
+                                &mut pending,
+                                http.as_ref(),
+                                &cfg,
+                                &timezone,
+                                &logger,
+                            );
+                            deadline = None;
+                        }
+                        Err(RecvTimeoutError::Disconnected) => {
+                            flush_pending_batches(
+                                &mut pending,
+                                http.as_ref(),
+                                &cfg,
+                                &timezone,
+                                &logger,
+                            );
+                            break;
                         }
                     }
                 }

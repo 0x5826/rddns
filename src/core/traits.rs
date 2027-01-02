@@ -91,6 +91,23 @@ pub struct InterfaceAddr {
     pub is_deprecated: bool,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum NeighborState {
+    Permanent,
+    Reachable,
+    Delay,
+    Probe,
+    Stale,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NeighborEntry {
+    pub ip: IpAddr,
+    pub mac: [u8; 6],
+    pub device: String,
+    pub state: NeighborState,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NetEvent {
     pub device: String,
@@ -98,6 +115,9 @@ pub struct NetEvent {
 
 pub trait NetMonitor: Send + Sync {
     fn get_addrs(&self, device: &str) -> Result<Vec<InterfaceAddr>, String>;
+    fn get_neighbors(&self, _device: Option<&str>) -> Result<Vec<NeighborEntry>, String> {
+        Err("neighbor table reading is not supported by this NetMonitor".to_string())
+    }
     fn poll_events(&self, timeout: Duration) -> Result<Vec<NetEvent>, String>;
 }
 
@@ -180,4 +200,27 @@ pub struct NoopNotifier;
 
 impl Notifier for NoopNotifier {
     fn notify(&self, _event: NotifyEvent) {}
+}
+
+#[derive(Debug, Clone)]
+pub struct HookEvent {
+    pub command: String,
+    pub timeout_sec: u64,
+    pub record_id: String,
+    pub provider: String,
+    pub domain: String,
+    pub record_type: String,
+    pub old_ip: String,
+    pub new_ip: String,
+    pub timestamp: u64,
+}
+
+pub trait HookRunner: Send + Sync {
+    fn trigger(&self, event: HookEvent);
+}
+
+pub struct NoopHookRunner;
+
+impl HookRunner for NoopHookRunner {
+    fn trigger(&self, _event: HookEvent) {}
 }

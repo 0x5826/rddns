@@ -15,6 +15,10 @@ pub struct Config {
 pub struct GlobalConfig {
     #[serde(default = "default_log_level")]
     pub log_level: String,
+    #[serde(default)]
+    pub log_file: String,
+    #[serde(default = "default_log_max_kb")]
+    pub log_max_kb: u64,
     #[serde(default = "default_timezone")]
     pub timezone: String,
     #[serde(default = "default_check_interval")]
@@ -27,6 +31,8 @@ pub struct GlobalConfig {
     pub dns_timeout: u64,
     #[serde(default = "default_max_backoff")]
     pub max_backoff: u64,
+    #[serde(default = "default_backoff_notify_threshold")]
+    pub backoff_notify_threshold: u32,
     #[serde(default = "default_provider_verify_cooldown_sec")]
     pub provider_verify_cooldown_sec: u64,
     #[serde(default)]
@@ -42,6 +48,14 @@ pub struct GlobalConfig {
     #[serde(default = "default_true")]
     pub ip6_force_v6: bool,
     #[serde(default)]
+    pub probe_bind_device: String,
+    #[serde(default)]
+    pub probe_so_mark: u32,
+    #[serde(default)]
+    pub on_updated_cmd: String,
+    #[serde(default = "default_hook_timeout")]
+    pub hook_timeout: u64,
+    #[serde(default)]
     pub webhook: WebhookConfig,
 }
 
@@ -49,12 +63,15 @@ impl Default for GlobalConfig {
     fn default() -> Self {
         Self {
             log_level: default_log_level(),
+            log_file: String::new(),
+            log_max_kb: default_log_max_kb(),
             timezone: default_timezone(),
             check_interval: default_check_interval(),
             debounce_sec: default_debounce_sec(),
             http_timeout: default_http_timeout(),
             dns_timeout: default_dns_timeout(),
             max_backoff: default_max_backoff(),
+            backoff_notify_threshold: default_backoff_notify_threshold(),
             provider_verify_cooldown_sec: default_provider_verify_cooldown_sec(),
             ca_file: String::new(),
             dns_servers: Vec::new(),
@@ -62,6 +79,10 @@ impl Default for GlobalConfig {
             ip4_force_v4: true,
             ip6_urls: default_ip6_urls(),
             ip6_force_v6: true,
+            probe_bind_device: String::new(),
+            probe_so_mark: 0,
+            on_updated_cmd: String::new(),
+            hook_timeout: default_hook_timeout(),
             webhook: WebhookConfig::default(),
         }
     }
@@ -105,6 +126,10 @@ pub struct WebhookConfig {
     pub body_template: String,
     #[serde(default)]
     pub event_templates: BTreeMap<String, EventTemplate>,
+    #[serde(default)]
+    pub events: Vec<String>,
+    #[serde(default)]
+    pub batch_window_sec: u64,
 }
 
 impl Default for WebhookConfig {
@@ -124,6 +149,8 @@ impl Default for WebhookConfig {
             title_template: String::new(),
             body_template: String::new(),
             event_templates: BTreeMap::new(),
+            events: Vec::new(),
+            batch_window_sec: 0,
         }
     }
 }
@@ -146,11 +173,13 @@ impl RecordType {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Deserialize, Serialize)]
-#[serde(rename_all = "lowercase")]
+#[serde(rename_all = "snake_case")]
 pub enum IpSource {
     Interface,
     Url,
     Cmd,
+    Neighbor,
+    Ipv6Prefix,
 }
 
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
@@ -181,6 +210,12 @@ pub struct RecordConfig {
     #[serde(default)]
     pub ip_cmd: String,
     #[serde(default)]
+    pub neighbor_mac: String,
+    #[serde(default)]
+    pub ipv6_suffix: String,
+    #[serde(default)]
+    pub ipv6_prefix_len: u8,
+    #[serde(default)]
     pub ipv6_match: String,
     #[serde(default)]
     pub fallback_to_url: bool,
@@ -191,11 +226,43 @@ pub struct RecordConfig {
     #[serde(default)]
     pub proxied: bool,
     #[serde(default)]
+    pub on_updated_cmd: String,
+    #[serde(default)]
     pub credentials: Credentials,
+}
+
+impl Default for RecordConfig {
+    fn default() -> Self {
+        Self {
+            id: String::new(),
+            enabled: true,
+            provider: "cloudflare".to_string(),
+            domain: String::new(),
+            zone: String::new(),
+            record_type: RecordType::A,
+            ip_source: IpSource::Interface,
+            device: String::new(),
+            ip_cmd: String::new(),
+            neighbor_mac: String::new(),
+            ipv6_suffix: String::new(),
+            ipv6_prefix_len: 0,
+            ipv6_match: String::new(),
+            fallback_to_url: false,
+            prefer_eui64: false,
+            ttl: default_ttl(),
+            proxied: false,
+            on_updated_cmd: String::new(),
+            credentials: Credentials::default(),
+        }
+    }
 }
 
 fn default_log_level() -> String {
     "info".to_string()
+}
+
+fn default_log_max_kb() -> u64 {
+    512
 }
 
 fn default_timezone() -> String {
@@ -220,6 +287,14 @@ fn default_dns_timeout() -> u64 {
 
 fn default_max_backoff() -> u64 {
     3600
+}
+
+fn default_backoff_notify_threshold() -> u32 {
+    3
+}
+
+fn default_hook_timeout() -> u64 {
+    30
 }
 
 fn default_provider_verify_cooldown_sec() -> u64 {
@@ -290,6 +365,15 @@ impl Config {
         if self.global.max_backoff < 30 {
             return Err("global.max_backoff must be >= 30".to_string());
         }
+        if self.global.hook_timeout == 0 {
+            return Err("global.hook_timeout must be > 0".to_string());
+        }
+        if self.global.probe_bind_device.len() >= 16 {
+            return Err(format!(
+                "global.probe_bind_device '{}' exceeds Linux IFNAMSIZ limit (15 bytes)",
+                self.global.probe_bind_device
+            ));
+        }
         if !self.global.ca_file.trim().is_empty()
             && !Path::new(self.global.ca_file.trim()).is_file()
         {
@@ -337,6 +421,18 @@ impl Config {
         }
 
         if self.global.webhook.enabled {
+            for ev_name in &self.global.webhook.events {
+                let norm = ev_name.trim().to_ascii_lowercase();
+                if !matches!(
+                    norm.as_str(),
+                    "ip_updated" | "backoff_reached" | "halted" | "recovered"
+                ) {
+                    return Err(format!(
+                        "global.webhook.events contains unsupported event '{}' (supported: ip_updated, backoff_reached, halted, recovered)",
+                        ev_name
+                    ));
+                }
+            }
             let kind = self.global.webhook.kind.to_ascii_lowercase();
             if !self.global.webhook.ca_file.trim().is_empty()
                 && !Path::new(self.global.webhook.ca_file.trim()).is_file()
@@ -443,6 +539,38 @@ impl Config {
                         id
                     ));
                 }
+            }
+            IpSource::Neighbor => {
+                if rec.record_type != RecordType::AAAA {
+                    return Err(format!(
+                        "record '{}': ip_source 'neighbor' only supports AAAA records",
+                        id
+                    ));
+                }
+                crate::core::ip::parse_mac(&rec.neighbor_mac)
+                    .map_err(|e| format!("record '{}': {}", id, e))?;
+            }
+            IpSource::Ipv6Prefix => {
+                if rec.record_type != RecordType::AAAA {
+                    return Err(format!(
+                        "record '{}': ip_source 'ipv6_prefix' only supports AAAA records",
+                        id
+                    ));
+                }
+                if rec.device.trim().is_empty() {
+                    return Err(format!(
+                        "record '{}': device is required when ip_source is 'ipv6_prefix'",
+                        id
+                    ));
+                }
+                if rec.ipv6_prefix_len > 127 {
+                    return Err(format!(
+                        "record '{}': ipv6_prefix_len must be 0 (auto) or 1..=127",
+                        id
+                    ));
+                }
+                crate::core::ip::parse_ipv6_suffix(&rec.ipv6_suffix)
+                    .map_err(|e| format!("record '{}': {}", id, e))?;
             }
         }
 

@@ -5,11 +5,14 @@ use rddns::config::Config;
 use rddns::control::{ControlEnvelope, ControlServer, error_json, ok_json};
 use rddns::core::engine::Engine;
 use rddns::core::hmac::parse_timezone_offset;
+use rddns::core::hook::ShellHookRunner;
 use rddns::core::notify::{
     WEBHOOK_VARIABLES, WebhookNotifier, parse_notify_event_kind, run_test_notify_with_tz,
 };
 use rddns::core::redact::{LogLevel, Logger, Redactor};
-use rddns::core::traits::{Clock, HttpClient, NetMonitor, NoopNotifier, Notifier, SystemClock};
+use rddns::core::traits::{
+    Clock, HookRunner, HttpClient, NetMonitor, NoopHookRunner, NoopNotifier, Notifier, SystemClock,
+};
 use serde_json::json;
 use std::env;
 use std::io::{BufRead, BufReader, Write};
@@ -222,6 +225,31 @@ fn run_ctl(socket_path: &str, method: &str, params_json: &str) -> Result<bool, S
     Ok(ok)
 }
 
+fn has_active_hook(cfg: &Config) -> bool {
+    let global_has = !cfg.global.on_updated_cmd.trim().is_empty();
+    for rec in &cfg.records {
+        if !rec.enabled {
+            continue;
+        }
+        let cmd = rec.on_updated_cmd.trim();
+        if cmd.eq_ignore_ascii_case("none") {
+            continue;
+        }
+        if !cmd.is_empty() || global_has {
+            return true;
+        }
+    }
+    false
+}
+
+fn build_hook_runner(cfg: &Config, logger: Arc<Logger>) -> Arc<dyn HookRunner> {
+    if has_active_hook(cfg) {
+        Arc::new(ShellHookRunner::spawn(logger))
+    } else {
+        Arc::new(NoopHookRunner)
+    }
+}
+
 fn build_notifier(cfg: &Config, logger: Arc<Logger>) -> Result<Arc<dyn Notifier>, String> {
     if !cfg.global.webhook.enabled {
         return Ok(Arc::new(NoopNotifier));
@@ -294,6 +322,11 @@ fn main() {
         LogLevel::parse(&config.global.log_level),
         Arc::clone(&redactor),
     ));
+    logger.configure_file(
+        &config.global.log_file,
+        config.global.log_max_kb,
+        &config.global.timezone,
+    );
 
     let (wake_r, wake_w) = match create_wake_pipe() {
         Ok(p) => p,
@@ -331,6 +364,23 @@ fn main() {
             process::exit(1);
         }
     };
+    let probe_http: Arc<dyn HttpClient> =
+        if !config.global.probe_bind_device.trim().is_empty() || config.global.probe_so_mark > 0 {
+            match UreqHttpClient::new_probe(
+                main_ca,
+                config.global.http_timeout,
+                &config.global.probe_bind_device,
+                config.global.probe_so_mark,
+            ) {
+                Ok(c) => Arc::new(c),
+                Err(e) => {
+                    logger.error(&format!("failed to init probe HTTP client: {}", e));
+                    process::exit(1);
+                }
+            }
+        } else {
+            Arc::clone(&http) as Arc<dyn HttpClient>
+        };
 
     let dns = Arc::new(UdpDnsResolver::new(
         &config.global.dns_servers,
@@ -360,6 +410,7 @@ fn main() {
         }
     };
 
+    let hook_runner = build_hook_runner(&config, Arc::clone(&logger));
     let mut engine = Engine::new(
         config,
         http,
@@ -370,6 +421,8 @@ fn main() {
         Arc::clone(&redactor),
         Arc::clone(&logger),
     );
+    engine.set_probe_http(probe_http);
+    engine.set_hook_runner(hook_runner);
 
     logger.info(&format!(
         "rddnsd {} started (socket={})",
@@ -458,16 +511,36 @@ fn reload_config(
         main_ca,
         new_cfg.global.http_timeout,
     )?);
+    let new_probe_http: Arc<dyn HttpClient> = if !new_cfg.global.probe_bind_device.trim().is_empty()
+        || new_cfg.global.probe_so_mark > 0
+    {
+        Arc::new(UreqHttpClient::new_probe(
+            main_ca,
+            new_cfg.global.http_timeout,
+            &new_cfg.global.probe_bind_device,
+            new_cfg.global.probe_so_mark,
+        )?)
+    } else {
+        Arc::clone(&new_http) as Arc<dyn HttpClient>
+    };
     let new_dns = Arc::new(UdpDnsResolver::new(
         &new_cfg.global.dns_servers,
         new_cfg.global.dns_timeout,
     ));
     let new_notifier = build_notifier(&new_cfg, Arc::clone(logger))?;
+    let new_hook_runner = build_hook_runner(&new_cfg, Arc::clone(logger));
 
     // Commit phase (infallible)
     logger.set_level(LogLevel::parse(&new_cfg.global.log_level));
+    logger.configure_file(
+        &new_cfg.global.log_file,
+        new_cfg.global.log_max_kb,
+        &new_cfg.global.timezone,
+    );
     engine.set_clients(new_http, new_dns);
+    engine.set_probe_http(new_probe_http);
     engine.set_notifier(new_notifier);
+    engine.set_hook_runner(new_hook_runner);
     let queued = engine.reload(new_cfg);
     Ok(queued)
 }
@@ -547,17 +620,17 @@ fn handle_control(
                 {
                     "id": "custom",
                     "required_fields": ["url"],
-                    "optional_fields": ["method", "headers", "body_template", "event_templates", "ca_file", "insecure_skip_verify"]
+                    "optional_fields": ["method", "headers", "body_template", "event_templates", "events", "batch_window_sec", "ca_file", "insecure_skip_verify"]
                 },
                 {
                     "id": "bark",
                     "required_fields": ["url"],
-                    "optional_fields": ["title_template", "body_template", "event_templates", "headers", "ca_file", "insecure_skip_verify"]
+                    "optional_fields": ["title_template", "body_template", "event_templates", "events", "batch_window_sec", "headers", "ca_file", "insecure_skip_verify"]
                 },
                 {
                     "id": "telegram",
                     "required_fields": ["chat_id"],
-                    "optional_fields": ["bot_token", "url", "parse_mode", "title_template", "body_template", "event_templates", "headers", "ca_file", "insecure_skip_verify"]
+                    "optional_fields": ["bot_token", "url", "parse_mode", "title_template", "body_template", "event_templates", "events", "batch_window_sec", "headers", "ca_file", "insecure_skip_verify"]
                 }
             ],
             "events": ["ip_updated", "backoff_reached", "halted", "recovered"],

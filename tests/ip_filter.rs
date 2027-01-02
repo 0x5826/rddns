@@ -203,17 +203,12 @@ fn interface_private_ip_falls_back_to_url_when_enabled() {
         enabled: true,
         provider: "cloudflare".to_string(),
         domain: "home.example.com".to_string(),
-        zone: String::new(),
         record_type: RecordType::A,
         ip_source: IpSource::Interface,
         device: "eth0".to_string(),
-        ip_cmd: String::new(),
-        ipv6_match: String::new(),
         fallback_to_url: true,
-        prefer_eui64: false,
-        ttl: 300,
-        proxied: false,
         credentials: Credentials::default(),
+        ..RecordConfig::default()
     };
     let http = MockUrlHttp::new(vec![
         Err(HttpError::Timeout("primary timed out".to_string())),
@@ -441,4 +436,160 @@ fn url_probe_extracts_ip_from_cn_wrapped_text_and_html() {
     )
     .unwrap();
     assert_eq!(ip6, "240e:3b0:1234::5678".parse::<IpAddr>().unwrap());
+}
+
+#[test]
+fn ipv6_prefix_composition_and_eui64_suffix() {
+    use rddns::config::{IpSource, RecordConfig};
+    use rddns::core::ip::{
+        compose_ipv6_from_prefix, detect_record_ip, mac_to_eui64_interface_id, parse_ipv6_suffix,
+        parse_mac,
+    };
+    use rddns::core::traits::{NetEvent, NetMonitor};
+    use std::time::Duration;
+
+    let mac = parse_mac("00:11:22:33:44:55").unwrap();
+    assert_eq!(mac, [0x00, 0x11, 0x22, 0x33, 0x44, 0x55]);
+    assert_eq!(
+        parse_mac("AA-BB-CC-DD-EE-FF").unwrap(),
+        [0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff]
+    );
+    assert!(parse_mac("invalid-mac").is_err());
+
+    // RFC 4291: flip bit 0x02 of first octet (0x00 -> 0x02) and insert ff:fe
+    let iid = mac_to_eui64_interface_id(mac);
+    assert_eq!(iid, 0x0211_22ff_fe33_4455);
+
+    let prefix: Ipv6Addr = "240e:3bb:3016:38e0::1".parse().unwrap();
+    // /64 + ::10:2
+    let s1 = parse_ipv6_suffix("::10:2").unwrap();
+    assert_eq!(
+        compose_ipv6_from_prefix(prefix, 64, s1),
+        "240e:3bb:3016:38e0::10:2".parse::<Ipv6Addr>().unwrap()
+    );
+    // /60 + ::5:0:0:0:80 (subnet 5, host 80)
+    let s2 = parse_ipv6_suffix("::5:0:0:0:80").unwrap();
+    assert_eq!(
+        compose_ipv6_from_prefix(prefix, 60, s2),
+        "240e:3bb:3016:38e5::80".parse::<Ipv6Addr>().unwrap()
+    );
+    // /64 + eui64:<mac>
+    let s3 = parse_ipv6_suffix("eui64:00:11:22:33:44:55").unwrap();
+    assert_eq!(
+        compose_ipv6_from_prefix(prefix, 64, s3),
+        "240e:3bb:3016:38e0:211:22ff:fe33:4455"
+            .parse::<Ipv6Addr>()
+            .unwrap()
+    );
+
+    struct PrefixNet;
+    impl NetMonitor for PrefixNet {
+        fn get_addrs(&self, _device: &str) -> Result<Vec<InterfaceAddr>, String> {
+            Ok(vec![InterfaceAddr {
+                ip: IpAddr::V6("240e:3bb:3016:38e0::1".parse().unwrap()),
+                prefix_len: 64,
+                preferred_lft: 3600,
+                valid_lft: 7200,
+                is_temporary: false,
+                is_deprecated: false,
+            }])
+        }
+        fn poll_events(&self, _timeout: Duration) -> Result<Vec<NetEvent>, String> {
+            Ok(Vec::new())
+        }
+    }
+
+    let rec = RecordConfig {
+        id: "nas_v6".to_string(),
+        domain: "nas.example.com".to_string(),
+        record_type: RecordType::AAAA,
+        ip_source: IpSource::Ipv6Prefix,
+        device: "br-lan".to_string(),
+        ipv6_suffix: "::10:2".to_string(),
+        ..RecordConfig::default()
+    };
+    let http = MockUrlHttp::new(vec![]);
+    let (ip, src) = detect_record_ip(&rec, &[], &[], 5, &PrefixNet, &http).unwrap();
+    assert_eq!(ip, "240e:3bb:3016:38e0::10:2".parse::<IpAddr>().unwrap());
+    assert!(src.contains("br-lan/64"));
+}
+
+#[test]
+fn neighbor_ipv6_discovery_prefers_eui64_and_reachable_state() {
+    use rddns::config::{IpSource, RecordConfig};
+    use rddns::core::ip::detect_record_ip;
+    use rddns::core::traits::{NeighborEntry, NeighborState, NetEvent, NetMonitor};
+    use std::time::Duration;
+
+    struct NeighNet;
+    impl NetMonitor for NeighNet {
+        fn get_addrs(&self, _device: &str) -> Result<Vec<InterfaceAddr>, String> {
+            Ok(Vec::new())
+        }
+        fn get_neighbors(&self, _device: Option<&str>) -> Result<Vec<NeighborEntry>, String> {
+            Ok(vec![
+                // Link-local -> ignored
+                NeighborEntry {
+                    ip: IpAddr::V6("fe80::211:22ff:fe33:4455".parse().unwrap()),
+                    mac: [0x00, 0x11, 0x22, 0x33, 0x44, 0x55],
+                    device: "br-lan".to_string(),
+                    state: NeighborState::Reachable,
+                },
+                // Other host MAC -> ignored
+                NeighborEntry {
+                    ip: IpAddr::V6("240e:3bb:3016:38e0::999".parse().unwrap()),
+                    mac: [0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff],
+                    device: "br-lan".to_string(),
+                    state: NeighborState::Reachable,
+                },
+                // Temporary/random global IPv6 (Reachable)
+                NeighborEntry {
+                    ip: IpAddr::V6("240e:3bb:3016:38e0:abcd:1234:5678:9999".parse().unwrap()),
+                    mac: [0x00, 0x11, 0x22, 0x33, 0x44, 0x55],
+                    device: "br-lan".to_string(),
+                    state: NeighborState::Reachable,
+                },
+                // Stable EUI-64 global IPv6 (Stale)
+                NeighborEntry {
+                    ip: IpAddr::V6("240e:3bb:3016:38e0:211:22ff:fe33:4455".parse().unwrap()),
+                    mac: [0x00, 0x11, 0x22, 0x33, 0x44, 0x55],
+                    device: "br-lan".to_string(),
+                    state: NeighborState::Stale,
+                },
+            ])
+        }
+        fn poll_events(&self, _timeout: Duration) -> Result<Vec<NetEvent>, String> {
+            Ok(Vec::new())
+        }
+    }
+
+    let http = MockUrlHttp::new(vec![]);
+    let rec_eui = RecordConfig {
+        id: "nas_neigh".to_string(),
+        domain: "nas.example.com".to_string(),
+        record_type: RecordType::AAAA,
+        ip_source: IpSource::Neighbor,
+        device: "br-lan".to_string(),
+        neighbor_mac: "00:11:22:33:44:55".to_string(),
+        prefer_eui64: true,
+        ..RecordConfig::default()
+    };
+    let (ip1, src1) = detect_record_ip(&rec_eui, &[], &[], 5, &NeighNet, &http).unwrap();
+    assert_eq!(
+        ip1,
+        "240e:3bb:3016:38e0:211:22ff:fe33:4455"
+            .parse::<IpAddr>()
+            .unwrap()
+    );
+    assert!(src1.contains("00:11:22:33:44:55"));
+
+    let mut rec_reach = rec_eui.clone();
+    rec_reach.prefer_eui64 = false;
+    let (ip2, _) = detect_record_ip(&rec_reach, &[], &[], 5, &NeighNet, &http).unwrap();
+    assert_eq!(
+        ip2,
+        "240e:3bb:3016:38e0:abcd:1234:5678:9999"
+            .parse::<IpAddr>()
+            .unwrap()
+    );
 }

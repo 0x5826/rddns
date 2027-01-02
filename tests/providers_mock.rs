@@ -85,23 +85,15 @@ fn cloudflare_create_update_dry_run_and_invalid_json() {
     let clock = FixedClock(1_700_000_000);
     let cfg = RecordConfig {
         id: "cf1".to_string(),
-        enabled: true,
         provider: "cloudflare".to_string(),
         domain: "nas.example.com.cn".to_string(),
-        zone: String::new(),
         record_type: RecordType::A,
         ip_source: IpSource::Url,
-        device: String::new(),
-        ip_cmd: String::new(),
-        ipv6_match: String::new(),
-        fallback_to_url: false,
-        prefer_eui64: false,
-        ttl: 300,
-        proxied: false,
         credentials: Credentials {
             token: "cf_tok".to_string(),
             ..Credentials::default()
         },
+        ..RecordConfig::default()
     };
     provider.validate(&cfg).unwrap();
 
@@ -175,24 +167,17 @@ fn aliyun_double_tld_auto_split_and_update() {
     let clock = FixedClock(1_700_000_000);
     let cfg = RecordConfig {
         id: "ali1".to_string(),
-        enabled: true,
         provider: "aliyun".to_string(),
         domain: "vpn.corp.co.uk".to_string(),
-        zone: String::new(),
         record_type: RecordType::A,
         ip_source: IpSource::Url,
-        device: String::new(),
-        ip_cmd: String::new(),
-        ipv6_match: String::new(),
-        fallback_to_url: false,
-        prefer_eui64: false,
         ttl: 600,
-        proxied: false,
         credentials: Credentials {
             access_key_id: "LTAI_test".to_string(),
             access_key_secret: "secret_test".to_string(),
             ..Credentials::default()
         },
+        ..RecordConfig::default()
     };
     provider.validate(&cfg).unwrap();
 
@@ -239,24 +224,17 @@ fn tencent_handles_no_data_of_record_and_creates() {
     let clock = FixedClock(1_700_000_000);
     let cfg = RecordConfig {
         id: "tx1".to_string(),
-        enabled: true,
         provider: "tencent".to_string(),
         domain: "ipv6.example.com.cn".to_string(),
-        zone: String::new(),
         record_type: RecordType::AAAA,
         ip_source: IpSource::Url,
-        device: String::new(),
-        ip_cmd: String::new(),
-        ipv6_match: String::new(),
-        fallback_to_url: false,
-        prefer_eui64: false,
         ttl: 600,
-        proxied: false,
         credentials: Credentials {
             access_key_id: "AKID_test".to_string(),
             access_key_secret: "KEY_test".to_string(),
             ..Credentials::default()
         },
+        ..RecordConfig::default()
     };
     provider.validate(&cfg).unwrap();
 
@@ -323,4 +301,52 @@ fn udp_dns_query_and_response_parser() {
         parse_dns_response(&nx, 0x4242, 1).unwrap(),
         Vec::<IpAddr>::new()
     );
+}
+
+#[test]
+fn wildcard_domain_splits_and_syncs_across_providers() {
+    let zones = vec!["example.com.cn".to_string()];
+    assert_eq!(
+        split_domain_by_zones("*.example.com.cn", &zones),
+        Some(("*".to_string(), "example.com.cn".to_string()))
+    );
+    assert_eq!(
+        split_domain_by_zones("*.home.example.com.cn", &zones),
+        Some(("*.home".to_string(), "example.com.cn".to_string()))
+    );
+
+    let clock = FixedClock(1_700_000_000);
+    let cf = get_provider("cloudflare").unwrap();
+    let cfg = RecordConfig {
+        id: "cf_wild".to_string(),
+        provider: "cloudflare".to_string(),
+        domain: "*.home.example.com.cn".to_string(),
+        record_type: RecordType::A,
+        ip_source: IpSource::Url,
+        credentials: Credentials {
+            token: "tok".to_string(),
+            zone_id: "z1".to_string(),
+            ..Credentials::default()
+        },
+        ..RecordConfig::default()
+    };
+    let http = QueueHttp::new(vec![
+        json_resp(200, json!({"success": true, "result": []})),
+        json_resp(
+            200,
+            json!({"success": true, "result": {"id": "rw1", "name": "*.home.example.com.cn", "type": "A", "content": "203.0.113.8", "ttl": 300, "proxied": false}}),
+        ),
+    ]);
+    let ctx = ProviderContext {
+        http: &http,
+        clock: &clock,
+        http_timeout: 10,
+    };
+    let out = cf
+        .sync(&ctx, &cfg, "203.0.113.8".parse().unwrap(), false)
+        .unwrap();
+    assert_eq!(out.action, SyncAction::Created);
+    let body: serde_json::Value =
+        serde_json::from_slice(http.requests()[1].body.as_deref().unwrap()).unwrap();
+    assert_eq!(body["name"], "*.home.example.com.cn");
 }

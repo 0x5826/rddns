@@ -224,7 +224,7 @@ dependencies = [
 
 [[package]]
 name = "rddns"
-version = "2026.12.30-r1"
+version = "2027.1.2"
 dependencies = [
  "hmac",
  "libc",

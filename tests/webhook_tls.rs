@@ -3,7 +3,7 @@ use rddns::config::WebhookConfig;
 use rddns::core::notify::{build_webhook_request, run_test_notify, send_webhook_sync};
 use rddns::core::redact::Redactor;
 use rddns::core::traits::{
-    HttpClient, HttpIpFamily, HttpMethod, HttpRequest, NotifyEvent, NotifyEventKind,
+    HttpClient, HttpIpFamily, HttpMethod, HttpRequest, HttpResponse, NotifyEvent, NotifyEventKind,
 };
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
 use rustls::{ServerConfig, ServerConnection, StreamOwned};
@@ -359,4 +359,107 @@ fn test_notify_dry_run_previews_and_redacts_without_network() {
             .body
             .contains("[ip_updated] test.example.com -> 203.0.113.2")
     );
+}
+
+#[test]
+fn webhook_event_filter_and_batch_aggregation() {
+    use rddns::core::notify::{
+        WebhookNotifier, build_batch_webhook_request_with_tz, webhook_event_allowed,
+    };
+    use rddns::core::redact::{LogLevel, Logger};
+    use std::time::Duration;
+
+    let mut cfg = WebhookConfig {
+        enabled: true,
+        kind: "bark".to_string(),
+        url: "https://bark.local/key".to_string(),
+        events: vec!["halted".to_string(), "ip_updated".to_string()],
+        ..WebhookConfig::default()
+    };
+    assert!(webhook_event_allowed(&cfg, NotifyEventKind::IpUpdated));
+    assert!(webhook_event_allowed(&cfg, NotifyEventKind::Halted));
+    assert!(!webhook_event_allowed(
+        &cfg,
+        NotifyEventKind::BackoffReached
+    ));
+    assert!(!webhook_event_allowed(&cfg, NotifyEventKind::Recovered));
+
+    let ev1 = sample_event();
+    let mut ev2 = sample_event();
+    ev2.record_id = "home_v6".to_string();
+    ev2.record_type = "AAAA".to_string();
+    ev2.old_ip = "240e:3b0::1".to_string();
+    ev2.new_ip = "240e:3b0::2".to_string();
+
+    // Bark batch
+    let bark_req =
+        build_batch_webhook_request_with_tz(&cfg, &[ev1.clone(), ev2.clone()], "Asia/Shanghai")
+            .unwrap();
+    let bark_json: serde_json::Value =
+        serde_json::from_slice(bark_req.body.as_deref().unwrap()).unwrap();
+    assert_eq!(bark_json["title"], "RDDNS 更新成功 (2条)");
+    let bark_body = bark_json["body"].as_str().unwrap();
+    assert!(bark_body.contains("203.0.113.10"));
+    assert!(bark_body.contains("240e:3b0::2"));
+
+    // Telegram batch HTML
+    let tg_cfg = WebhookConfig {
+        enabled: true,
+        kind: "telegram".to_string(),
+        bot_token: "123:ABC".to_string(),
+        chat_id: "999".to_string(),
+        ..WebhookConfig::default()
+    };
+    let tg_req =
+        build_batch_webhook_request_with_tz(&tg_cfg, &[ev1.clone(), ev2.clone()], "Asia/Shanghai")
+            .unwrap();
+    let tg_json: serde_json::Value =
+        serde_json::from_slice(tg_req.body.as_deref().unwrap()).unwrap();
+    assert_eq!(tg_json["parse_mode"], "HTML");
+    assert!(tg_json["text"].as_str().unwrap().contains("2条"));
+
+    // Live batch window aggregation via WebhookNotifier
+    struct CaptureBatchHttp(Mutex<Vec<HttpRequest>>);
+    impl HttpClient for CaptureBatchHttp {
+        fn execute(
+            &self,
+            req: &HttpRequest,
+        ) -> Result<HttpResponse, rddns::core::traits::HttpError> {
+            self.0.lock().unwrap().push(req.clone());
+            Ok(HttpResponse {
+                status: 200,
+                headers: vec![],
+                body: b"ok".to_vec(),
+            })
+        }
+    }
+
+    cfg.batch_window_sec = 1;
+    let mock_http = Arc::new(CaptureBatchHttp(Mutex::new(Vec::new())));
+    let redactor = Arc::new(Redactor::default());
+    let logger = Arc::new(Logger::new(LogLevel::Error, redactor));
+    let notifier =
+        WebhookNotifier::spawn(cfg, "Asia/Shanghai".to_string(), mock_http.clone(), logger);
+
+    use rddns::core::traits::Notifier;
+    // Filtered-out event should be ignored
+    let mut ignored = sample_event();
+    ignored.event = NotifyEventKind::Recovered;
+    notifier.notify(ignored);
+
+    // Two allowed IpUpdated events within 1s window -> aggregated into 1 request
+    notifier.notify(ev1);
+    notifier.notify(ev2);
+    drop(notifier);
+    thread::sleep(Duration::from_millis(120));
+
+    let reqs = mock_http.0.lock().unwrap();
+    assert_eq!(
+        reqs.len(),
+        1,
+        "two events in batch window must coalesce into 1 HTTP request"
+    );
+    let payload: serde_json::Value =
+        serde_json::from_slice(reqs[0].body.as_deref().unwrap()).unwrap();
+    assert_eq!(payload["title"], "RDDNS 更新成功 (2条)");
 }

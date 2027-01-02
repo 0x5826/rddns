@@ -65,6 +65,7 @@ impl ControlServer {
 
         thread::Builder::new()
             .name("rddns-control".to_string())
+            .stack_size(256 * 1024)
             .spawn(move || {
                 for incoming in listener.incoming() {
                     if shutdown_bg.load(Ordering::Relaxed) {

@@ -1,6 +1,6 @@
 use crate::config::{IpSource, RecordConfig, RecordType};
 use crate::core::traits::{
-    HttpClient, HttpIpFamily, HttpMethod, HttpRequest, InterfaceAddr, NetMonitor,
+    HttpClient, HttpIpFamily, HttpMethod, HttpRequest, InterfaceAddr, NeighborEntry, NetMonitor,
 };
 use std::fmt;
 use std::io::Read;
@@ -59,6 +59,208 @@ pub fn is_public_ipv4(ip: Ipv4Addr) -> bool {
 /// unspecified (::), and multicast (ff00::/8).
 pub fn is_global_unicast_ipv6(ip: Ipv6Addr) -> bool {
     (ip.segments()[0] & 0xe000) == 0x2000
+}
+
+/// Parses a 6-byte MAC address in `aa:bb:cc:dd:ee:ff` or `aa-bb-cc-dd-ee-ff` format.
+pub fn parse_mac(raw: &str) -> Result<[u8; 6], String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("neighbor_mac is required".to_string());
+    }
+    let sep = if trimmed.contains(':') {
+        ':'
+    } else if trimmed.contains('-') {
+        '-'
+    } else {
+        return Err(format!(
+            "invalid MAC address '{}' (expected xx:xx:xx:xx:xx:xx)",
+            raw
+        ));
+    };
+    let parts: Vec<&str> = trimmed.split(sep).collect();
+    if parts.len() != 6 {
+        return Err(format!("invalid MAC address '{}' (expected 6 octets)", raw));
+    }
+    let mut mac = [0u8; 6];
+    for (i, part) in parts.iter().enumerate() {
+        if part.len() != 2 {
+            return Err(format!("invalid MAC octet '{}' in '{}'", part, raw));
+        }
+        mac[i] = u8::from_str_radix(part, 16)
+            .map_err(|_| format!("invalid hex MAC octet '{}' in '{}'", part, raw))?;
+    }
+    Ok(mac)
+}
+
+/// Formats a 6-byte MAC address as lowercase colon-separated hex.
+pub fn format_mac(mac: [u8; 6]) -> String {
+    format!(
+        "{:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}",
+        mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]
+    )
+}
+
+/// Computes the standard RFC 4291 modified EUI-64 64-bit interface identifier from a MAC address.
+pub fn mac_to_eui64_interface_id(mac: [u8; 6]) -> u64 {
+    let bytes = [
+        mac[0] ^ 0x02,
+        mac[1],
+        mac[2],
+        0xff,
+        0xfe,
+        mac[3],
+        mac[4],
+        mac[5],
+    ];
+    u64::from_be_bytes(bytes)
+}
+
+/// Parses an IPv6 host suffix specification into a 128-bit host-bit pattern.
+/// Supported formats:
+/// - `eui64:<mac>` (e.g. `eui64:aa:bb:cc:dd:ee:ff`)
+/// - IPv6 suffix with leading `::` (e.g. `::10:2`, `::1`, `::a:b:c:d`)
+/// - Bare suffix segments without leading `::` (e.g. `10:2`, `0:0:0:100`)
+pub fn parse_ipv6_suffix(raw: &str) -> Result<u128, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("ipv6_suffix is required".to_string());
+    }
+
+    let lower = trimmed.to_ascii_lowercase();
+    if let Some(mac_str) = lower.strip_prefix("eui64:") {
+        let mac = parse_mac(mac_str)?;
+        return Ok(mac_to_eui64_interface_id(mac) as u128);
+    }
+
+    let candidate = if trimmed.starts_with("::") {
+        trimmed.to_string()
+    } else if let Some(rest) = trimmed.strip_prefix(':') {
+        format!("::{}", rest)
+    } else {
+        format!("::{}", trimmed)
+    };
+
+    let addr = candidate.parse::<Ipv6Addr>().map_err(|_| {
+        format!(
+            "invalid ipv6_suffix '{}' (expected e.g. ::10:2 or eui64:aa:bb:cc:dd:ee:ff)",
+            raw
+        )
+    })?;
+    Ok(u128::from(addr))
+}
+
+/// Combines the top `prefix_len` bits of `prefix_ip` with the bottom `(128 - prefix_len)` bits of `suffix_bits`.
+pub fn compose_ipv6_from_prefix(
+    prefix_ip: Ipv6Addr,
+    prefix_len: u8,
+    suffix_bits: u128,
+) -> Ipv6Addr {
+    let plen = prefix_len.clamp(1, 127);
+    let mask = !0u128 << (128 - plen);
+    let combined = (u128::from(prefix_ip) & mask) | (suffix_bits & !mask);
+    Ipv6Addr::from(combined)
+}
+
+/// Selects a valid global unicast IPv6 address from kernel neighbor entries matching `mac`.
+/// Ranks by EUI-64 preference (when enabled), neighbor reachability state, and optional `ipv6_match`.
+pub fn select_ipv6_from_neighbors(
+    neighbors: &[NeighborEntry],
+    mac: [u8; 6],
+    prefer_eui64: bool,
+    ipv6_match: &str,
+) -> Result<(Ipv6Addr, String), IpDetectError> {
+    let mut candidates: Vec<&NeighborEntry> = neighbors
+        .iter()
+        .filter(|n| match n.ip {
+            IpAddr::V6(v6) => n.mac == mac && is_global_unicast_ipv6(v6),
+            IpAddr::V4(_) => false,
+        })
+        .collect();
+
+    if candidates.is_empty() {
+        return Err(IpDetectError {
+            message: format!(
+                "no global unicast IPv6 neighbor found for MAC {}",
+                format_mac(mac)
+            ),
+            fatal: false,
+        });
+    }
+
+    let expected_eui64 = mac_to_eui64_interface_id(mac);
+    candidates.sort_by(|a, b| {
+        let a_eui = match a.ip {
+            IpAddr::V6(v6) => (u128::from(v6) as u64) == expected_eui64,
+            IpAddr::V4(_) => false,
+        };
+        let b_eui = match b.ip {
+            IpAddr::V6(v6) => (u128::from(v6) as u64) == expected_eui64,
+            IpAddr::V4(_) => false,
+        };
+        let eui_ord = if prefer_eui64 {
+            b_eui.cmp(&a_eui)
+        } else {
+            std::cmp::Ordering::Equal
+        };
+        eui_ord
+            .then_with(|| a.state.cmp(&b.state))
+            .then_with(|| a.ip.to_string().cmp(&b.ip.to_string()))
+    });
+
+    // Deduplicate identical IPs preserving highest-priority order.
+    let mut unique: Vec<&NeighborEntry> = Vec::with_capacity(candidates.len());
+    for entry in candidates {
+        if !unique.iter().any(|u| u.ip == entry.ip) {
+            unique.push(entry);
+        }
+    }
+
+    let rule = ipv6_match.trim().to_ascii_lowercase();
+    let chosen = if !rule.is_empty() {
+        if let Some(idx_str) = rule.strip_prefix('@') {
+            let one_based = idx_str.parse::<usize>().map_err(|_| IpDetectError {
+                message: format!("invalid ipv6_match index '{}'", ipv6_match),
+                fatal: true,
+            })?;
+            if one_based == 0 || one_based > unique.len() {
+                return Err(IpDetectError {
+                    message: format!(
+                        "ipv6_match '{}' out of range (MAC {} has {} neighbor IPv6 addrs)",
+                        ipv6_match,
+                        format_mac(mac),
+                        unique.len()
+                    ),
+                    fatal: false,
+                });
+            }
+            unique[one_based - 1]
+        } else {
+            unique
+                .into_iter()
+                .find(|entry| match entry.ip {
+                    IpAddr::V6(v6) => ipv6_matches_rule(&v6.to_string(), &rule),
+                    IpAddr::V4(_) => false,
+                })
+                .ok_or_else(|| IpDetectError {
+                    message: format!(
+                        "no neighbor IPv6 for MAC {} matched rule '{}'",
+                        format_mac(mac),
+                        ipv6_match
+                    ),
+                    fatal: false,
+                })?
+        }
+    } else {
+        unique[0]
+    };
+
+    match chosen.ip {
+        IpAddr::V6(v6) => Ok((
+            v6,
+            format!("via neighbor {} on {}", format_mac(mac), chosen.device),
+        )),
+        IpAddr::V4(_) => unreachable!(),
+    }
 }
 
 pub fn select_ipv4_from_addrs(
@@ -666,6 +868,78 @@ pub fn detect_record_ip_with_options(
                 last_good_idx,
             )?;
             Ok((ip, format!("via {}", url)))
+        }
+        IpSource::Neighbor => {
+            if rec.record_type != RecordType::AAAA {
+                return Err(IpDetectError {
+                    message: "ip_source 'neighbor' only supports AAAA records".to_string(),
+                    fatal: true,
+                });
+            }
+            let mac = parse_mac(&rec.neighbor_mac).map_err(|message| IpDetectError {
+                message,
+                fatal: true,
+            })?;
+            let dev_filter = (!rec.device.trim().is_empty()).then_some(rec.device.trim());
+            let neighbors = net.get_neighbors(dev_filter).map_err(|e| IpDetectError {
+                message: format!("failed to read neighbor table: {}", e),
+                fatal: false,
+            })?;
+            let (ip, src) =
+                select_ipv6_from_neighbors(&neighbors, mac, rec.prefer_eui64, &rec.ipv6_match)?;
+            Ok((IpAddr::V6(ip), src))
+        }
+        IpSource::Ipv6Prefix => {
+            if rec.record_type != RecordType::AAAA {
+                return Err(IpDetectError {
+                    message: "ip_source 'ipv6_prefix' only supports AAAA records".to_string(),
+                    fatal: true,
+                });
+            }
+            if rec.device.trim().is_empty() {
+                return Err(IpDetectError {
+                    message: "ip_source 'ipv6_prefix' requires device".to_string(),
+                    fatal: true,
+                });
+            }
+            let suffix_bits =
+                parse_ipv6_suffix(&rec.ipv6_suffix).map_err(|message| IpDetectError {
+                    message,
+                    fatal: true,
+                })?;
+            let addrs = net.get_addrs(&rec.device).map_err(|e| IpDetectError {
+                message: format!("failed to read interface {}: {}", rec.device, e),
+                fatal: false,
+            })?;
+            let prefix_ip = select_ipv6_from_addrs_filtered(
+                &addrs,
+                &rec.device,
+                rec.prefer_eui64,
+                &rec.ipv6_match,
+            )?;
+            let detected_plen = addrs
+                .iter()
+                .find(|a| a.ip == IpAddr::V6(prefix_ip))
+                .map(|a| a.prefix_len)
+                .unwrap_or(64);
+            let effective_plen = if rec.ipv6_prefix_len > 0 {
+                rec.ipv6_prefix_len
+            } else if detected_plen > 0 && detected_plen < 128 {
+                detected_plen
+            } else {
+                64
+            };
+            let composed = compose_ipv6_from_prefix(prefix_ip, effective_plen, suffix_bits);
+            if !is_global_unicast_ipv6(composed) {
+                return Err(IpDetectError {
+                    message: format!("composed IPv6 {} is not global unicast", composed),
+                    fatal: false,
+                });
+            }
+            Ok((
+                IpAddr::V6(composed),
+                format!("via prefix {}/{} + suffix", rec.device, effective_plen),
+            ))
         }
     }
 }
