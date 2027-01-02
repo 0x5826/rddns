@@ -1,9 +1,9 @@
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use std::collections::{BTreeMap, HashSet};
 use std::fs;
 use std::path::Path;
 
-#[derive(Debug, Clone, Deserialize, Serialize)]
+#[derive(Debug, Clone, Deserialize)]
 pub struct Config {
     #[serde(default)]
     pub global: GlobalConfig,
@@ -11,7 +11,7 @@ pub struct Config {
     pub records: Vec<RecordConfig>,
 }
 
-#[derive(Debug, Clone, Deserialize, Serialize)]
+#[derive(Debug, Clone, Deserialize)]
 pub struct GlobalConfig {
     #[serde(default = "default_log_level")]
     pub log_level: String,
@@ -88,7 +88,7 @@ impl Default for GlobalConfig {
     }
 }
 
-#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[derive(Debug, Clone, Default, Deserialize)]
 pub struct EventTemplate {
     #[serde(default)]
     pub title: String,
@@ -96,7 +96,7 @@ pub struct EventTemplate {
     pub body: String,
 }
 
-#[derive(Debug, Clone, Deserialize, Serialize)]
+#[derive(Debug, Clone, Deserialize)]
 pub struct WebhookConfig {
     #[serde(default)]
     pub enabled: bool,
@@ -155,7 +155,7 @@ impl Default for WebhookConfig {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Deserialize, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Deserialize)]
 pub enum RecordType {
     #[serde(rename = "A")]
     A,
@@ -172,7 +172,7 @@ impl RecordType {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Deserialize, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum IpSource {
     Interface,
@@ -182,7 +182,7 @@ pub enum IpSource {
     Ipv6Prefix,
 }
 
-#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[derive(Debug, Clone, Default, Deserialize)]
 pub struct Credentials {
     #[serde(default)]
     pub token: String,
@@ -194,7 +194,7 @@ pub struct Credentials {
     pub zone_id: String,
 }
 
-#[derive(Debug, Clone, Deserialize, Serialize)]
+#[derive(Debug, Clone, Deserialize)]
 pub struct RecordConfig {
     pub id: String,
     #[serde(default = "default_true")]

@@ -65,7 +65,7 @@ jobs:
 
       - name: Build static musl binary
         env:
-          RUSTFLAGS: "-C target-feature=+crt-static"
+          RUSTFLAGS: "-C target-feature=+crt-static -C link-arg=-Wl,--gc-sections -C link-arg=-s"
         run: cargo zigbuild --release --locked --target ${{ matrix.target }}
 
       - name: Verify static linkage and size gate (<= 2.0 MB)
