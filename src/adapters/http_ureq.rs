@@ -452,17 +452,13 @@ impl UreqHttpClient {
             .build();
 
         let dev = bind_device.trim();
-        let agent = if !dev.is_empty() || so_mark > 0 {
-            let connector = ()
-                .chain(BoundTcpConnector {
-                    bind_device: dev.to_string(),
-                    so_mark,
-                })
-                .chain(RustlsConnector::default());
-            Agent::with_parts(config, connector, DefaultResolver::default())
-        } else {
-            config.into()
-        };
+        let connector = ()
+            .chain(BoundTcpConnector {
+                bind_device: dev.to_string(),
+                so_mark,
+            })
+            .chain(RustlsConnector::default());
+        let agent = Agent::with_parts(config, connector, DefaultResolver::default());
 
         Ok(Self {
             agent,
